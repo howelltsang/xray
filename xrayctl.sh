@@ -1596,32 +1596,216 @@ menu_arguments() {
 menu_add() {
     local name protocol port address cert domain host answer
     local -a args
-    read -r -p '节点名：' name || return 0
-    read -r -p '协议 [vless/trojan/vmess/socks/http]：' protocol || return 0
-    read -r -p '端口 [443]：' port || return 0
-    read -r -p '监听地址 [127.0.0.1]：' address || return 0
+    read -r -p '节点名：' name || return 1
+    read -r -p '协议 [vless/trojan/vmess/socks/http]：' protocol || return 1
+    read -r -p '端口 [443]：' port || return 1
+    read -r -p '监听地址 [127.0.0.1]：' address || return 1
     protocol=${protocol:-vless}
     address=${address:-127.0.0.1}
     args=(add "$name" --protocol "$protocol" --port "${port:-443}" --listen "$address")
     case "$protocol" in
         socks|http)
             if ! ip_is_loopback "$address"; then
-                read -r -p '只在可信网络中使用明文代理？[yes/N]：' answer || return 0
+                read -r -p '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
                 [[ $answer != yes ]] || args+=(--allow-cleartext)
             fi
-            read -r -p '用于生成链接的地址（可留空）：' host || return 0
+            read -r -p '用于生成链接的地址（可留空）：' host || return 1
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         *)
-            read -r -p '已导入的证书名：' cert || return 0
-            read -r -p '域名：' domain || return 0
+            read -r -p '已导入的证书名：' cert || return 1
+            read -r -p '域名：' domain || return 1
             args+=(--cert "$cert" --domain "$domain")
             ;;
     esac
-    read -r -p '确认创建？[yes/N]：' answer || return 0
+    read -r -p '确认创建？[yes/N]：' answer || return 1
     if [[ $answer == yes ]]; then
         "$BASH" "$SCRIPT_PATH" "${args[@]}" || true
     fi
+}
+
+menu_run_input() {
+    local input=$1
+    shift
+    local -a menu_args
+    if ! menu_arguments "$input"; then
+        printf '%s\n' '输入中的引号或转义符不完整。' >&2
+    elif (( $# + ${#menu_args[@]} )); then
+        "$BASH" "$SCRIPT_PATH" "$@" "${menu_args[@]}" || true
+    fi
+}
+
+menu_show_page() {
+    local title=$1 back=$2 item number=1
+    shift 2
+    printf '\n%s\n' "$title"
+    for item; do
+        printf '%d. %s\n' "$number" "${item%%|*}"
+        number=$((number + 1))
+    done
+    printf '0. %s\n' "$back"
+    printf '%s\n' '输入数字选择，输入 ? 重显菜单，也可直接输入命令。'
+}
+
+# Each entry specifies the label, action, optional argument prompt, and confirmation.
+menu_page() {
+    local title=$1 back=$2 input label action prompt confirm arguments answer
+    shift 2
+    local -a items=("$@") command_args
+    menu_show_page "$title" "$back" "${items[@]}"
+    while read -r -p 'xrayctl> ' input; do
+        case "$input" in
+            0|exit|quit) return 0 ;;
+            '?') menu_show_page "$title" "$back" "${items[@]}" ;;
+            [1-9]|[1-9][0-9])
+                if (( input > ${#items[@]} )); then
+                    printf '%s\n' '请选择菜单中的数字。' >&2
+                    continue
+                fi
+                IFS='|' read -r label action prompt confirm <<< "${items[input-1]}"
+                if [[ $action == menu_* ]]; then
+                    "$action" || return 1
+                    menu_show_page "$title" "$back" "${items[@]}"
+                    continue
+                fi
+                arguments=
+                if [[ -n $prompt ]]; then
+                    IFS= read -r -p "$prompt（留空取消）：" arguments || return 1
+                    [[ $arguments =~ [^[:space:]] ]] || continue
+                fi
+                if [[ $confirm == yes ]]; then
+                    read -r -p "确认执行「$label」？[yes/N]：" answer || return 1
+                    [[ $answer == yes ]] || continue
+                fi
+                IFS=' ' read -r -a command_args <<< "$action"
+                menu_run_input "$arguments" "${command_args[@]}"
+                ;;
+            [0-9]*) printf '%s\n' '请选择菜单中的数字。' >&2 ;;
+            *) menu_run_input "$input" ;;
+        esac
+    done
+    return 1
+}
+
+menu_diagnostics() {
+    menu_page '基础与诊断' '返回' \
+        '查看版本|version' \
+        '运行诊断|doctor'
+}
+
+menu_nodes() {
+    menu_page '节点' '返回' \
+        '列出节点|list' \
+        '引导创建节点|menu_add' \
+        '查看节点|info|节点名' \
+        '编辑节点|edit|节点名与选项（--host HOST 或 --json FILE）' \
+        '启用节点|enable|节点名' \
+        '禁用节点|disable|节点名' \
+        '删除节点|delete|节点名|yes' \
+        '生成连接链接|url|节点名 用户名' \
+        '生成二维码|qr|节点名 用户名' \
+        '导入节点 JSON|add|节点名 --json FILE'
+}
+
+menu_users() {
+    menu_page '用户' '返回' \
+        '列出用户|user list|节点名' \
+        '添加用户|user add|节点名 用户名' \
+        '启用用户|user enable|节点名 用户名' \
+        '禁用用户|user disable|节点名 用户名' \
+        '删除用户|user delete|节点名 用户名|yes'
+}
+
+menu_outbounds() {
+    menu_page '出站' '返回' \
+        '列出出站|outbound list' \
+        '添加出站|outbound add|出站名与选项（--type direct、--type block 或 --json FILE）' \
+        '编辑出站|outbound edit|出站名与选项（--type direct、--type block 或 --json FILE）' \
+        '删除出站|outbound delete|出站名|yes' \
+        '设置默认出站|outbound default|出站名'
+}
+
+menu_routes() {
+    menu_page '路由' '返回' \
+        '列出路由规则|route list' \
+        '添加路由规则|route add --json|JSON 文件路径' \
+        '编辑路由规则|route edit|规则序号 --json FILE' \
+        '删除路由规则|route delete|规则序号|yes' \
+        '调整路由顺序|route move|规则序号 目标序号'
+}
+
+menu_dns() {
+    menu_page 'DNS' '返回' \
+        '查看 DNS|dns show' \
+        '导入 DNS 配置|dns edit --json|JSON 文件路径'
+}
+
+menu_config() {
+    menu_page '配置' '返回' \
+        '查看配置|config show' \
+        '导入完整配置|config import --json|JSON 文件路径|yes' \
+        '恢复中断事务|config recover'
+}
+
+menu_certs() {
+    menu_page '证书' '返回' \
+        '列出证书|cert list' \
+        '导入证书|cert import|证书名 --chain FILE --key FILE' \
+        '签发证书|cert issue|域名 --email EMAIL' \
+        '续期证书|cert renew' \
+        '模拟证书续期|cert renew --dry-run'
+}
+
+menu_firewall() {
+    menu_page '防火墙' '返回' \
+        '查看防火墙规则|firewall show' \
+        '应用防火墙规则|firewall apply|端口 --allow CIDR（可重复指定 --allow）|yes' \
+        '移除防火墙规则|firewall remove --yes||yes'
+}
+
+menu_network() {
+    menu_page '配置与网络' '返回' \
+        '出站|menu_outbounds' \
+        '路由|menu_routes' \
+        'DNS|menu_dns' \
+        '配置|menu_config' \
+        '证书|menu_certs' \
+        '防火墙|menu_firewall'
+}
+
+menu_service() {
+    menu_page '服务与日志' '返回' \
+        '查看服务状态|status' \
+        '启动服务|start' \
+        '停止服务|stop' \
+        '重启服务|restart' \
+        '查看最近 50 行日志|log' \
+        '验证运行配置|test'
+}
+
+menu_maintenance() {
+    local version_prompt='固定版本号（例如 vX.Y.Z，离线可追加 --archive ZIP --sha256 HEX）'
+    menu_page '内核安装、更新与备份' '返回' \
+        "安装 Xray 内核|install --version|$version_prompt" \
+        "更新 Xray 内核|update core --version|$version_prompt" \
+        "更新 Geo 数据|update geo --version|$version_prompt" \
+        '创建配置备份|backup' \
+        '列出备份|backups' \
+        '从指定备份恢复|restore|备份编号|yes' \
+        '回滚到最近备份|rollback||yes' \
+        '卸载 Xray|uninstall --yes||yes'
+}
+
+menu_tools() {
+    menu_page '工具' '返回' \
+        '生成 UUID|uuid' \
+        '查询端口|port|端口' \
+        '生成密码|key password' \
+        '生成 Short ID|key shortid' \
+        '生成 X25519 密钥|key x25519' \
+        '查看 Xray 内核版本|core version' \
+        '查看 Xray 内核帮助|core help' \
+        '生成 VLESS 加密配置|core vlessenc'
 }
 
 interactive_menu() {
@@ -1629,32 +1813,15 @@ interactive_menu() {
         show_help
         return
     fi
-    local input
-    local -a menu_args
-    printf '%s\n' "Xrayctl $VERSION" \
-        '1. 基础与诊断' '2. 节点' '3. 用户' '4. 配置与网络' \
-        '5. 服务与日志' '6. 内核安装、更新与备份' '7. 工具' '8. 引导创建节点' '0. 退出' \
-        '可直接输入命令和参数。'
-    while read -r -p 'xrayctl> ' input; do
-        case "$input" in
-            0|exit|quit) return 0 ;;
-            1) printf '%s\n' 'version doctor' ;;
-            2) printf '%s\n' 'add list info edit delete enable disable url qr' ;;
-            3) printf '%s\n' 'user' ;;
-            4) printf '%s\n' 'outbound route dns config cert firewall' ;;
-            5) printf '%s\n' 'start stop restart status log test' ;;
-            6) printf '%s\n' 'install update backup backups restore rollback uninstall' ;;
-            7) printf '%s\n' 'uuid key port core' ;;
-            8) menu_add ;;
-            *)
-                if ! menu_arguments "$input"; then
-                    printf '%s\n' '输入中的引号或转义符不完整。' >&2
-                elif (( ${#menu_args[@]} )); then
-                    "$BASH" "$SCRIPT_PATH" "${menu_args[@]}" || true
-                fi
-                ;;
-        esac
-    done
+    menu_page "Xrayctl $VERSION" '退出' \
+        '基础与诊断|menu_diagnostics' \
+        '节点|menu_nodes' \
+        '用户|menu_users' \
+        '配置与网络|menu_network' \
+        '服务与日志|menu_service' \
+        '内核安装、更新与备份|menu_maintenance' \
+        '工具|menu_tools' \
+        '引导创建节点|menu_add' || true
 }
 
 main() {

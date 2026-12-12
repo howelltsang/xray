@@ -1,0 +1,44 @@
+# 本地环境和编辑器文件
+.env
+.env.*
+!.env.example
+!.env.sample
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# 临时文件和测试缓存
+/.cache/
+/.tmp/
+/tmp/
+.pytest_cache/
+__pycache__/
+*.log
+*.bak
+
+# Xray 本地配置、管理状态和备份
+/config.json
+/exit.json
+/state.json
+/pending.json
+/update-pending.json
+/backups/
+/versions/
+/certs/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 下载的安装包和解压文件
+*.zip
+*.zip.dgst
+*.tar.gz
+*.tgz
+/xray
+/geoip.dat
+/geosite.dat
