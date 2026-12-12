@@ -1,0 +1,1867 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+VERSION=1.0.0
+SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
+BASE=/var/lib/xrayctl
+CONF_DIR=/usr/local/etc/xray
+CONFIG=$CONF_DIR/config.json
+STATE=$BASE/state.json
+JOURNAL=$BASE/pending.json
+UPDATE_JOURNAL=$BASE/update-pending.json
+BACKUPS=$BASE/backups
+CORE=/usr/local/bin/xray
+ASSETS=/usr/local/share/xray
+UNIT=/etc/systemd/system/xray.service
+WORK=
+
+die() {
+    printf '错误：%s\n' "$*" >&2
+    exit 1
+}
+
+usage_error() {
+    printf '错误：%s\n' "$*" >&2
+    exit 2
+}
+
+need() {
+    local executable
+    for executable; do
+        command -v -- "$executable" >/dev/null || die "缺少命令 $executable，请先安装相应的 Debian 软件包"
+    done
+}
+
+require_root() {
+    (( EUID == 0 )) || die '此操作需要 root（sudo）'
+}
+
+require_tag() {
+    [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$ ]] || die "无效标识：$1"
+}
+
+require_port() {
+    [[ $1 =~ ^0*([0-9]{1,5})$ ]] &&
+        (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )) ||
+        die '无效端口，范围为 1–65535'
+}
+
+uuid() {
+    local value
+    IFS= read -r value </proc/sys/kernel/random/uuid
+    printf '%s\n' "$value"
+}
+
+random_password() {
+    need openssl
+    openssl rand -base64 "${1:-24}" | tr '/+' '_-' | tr -d '='
+}
+
+new_workdir() {
+    WORK=$(mktemp -d /tmp/xrayctl.XXXXXXXX)
+    trap 'rm -rf -- "$WORK"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
+ipv4_valid() {
+    local address=$1 octet
+    local -a octets
+    [[ $address =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS=. read -r -a octets <<<"$address"
+    for octet in "${octets[@]}"; do
+        [[ $octet == 0 || $octet != 0* ]] && (( 10#$octet <= 255 )) || return 1
+    done
+}
+
+ipv6_groups() {
+    local address=$1 left right suffix ipv4_tail groups=0
+    local -a halves=() before=() after=() octets
+    if [[ $address == *.* ]]; then
+        [[ $address == *:* ]] || return 1
+        suffix=${address##*:}
+        ipv4_valid "$suffix" || return 1
+        IFS=. read -r -a octets <<<"$suffix"
+        printf -v ipv4_tail '%x:%x' "$((10#${octets[0]} * 256 + 10#${octets[1]}))" \
+            "$((10#${octets[2]} * 256 + 10#${octets[3]}))"
+        address=${address%:*}:$ipv4_tail
+    fi
+    if [[ $address == *::* ]]; then
+        left=${address%%::*}
+        right=${address#*::}
+        halves=("$left" "$right")
+    else
+        [[ -n $address ]] || return 1
+        halves=("$address")
+    fi
+    local half
+    for half in "${halves[@]}"; do
+        [[ -z $half || $half =~ ^[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4})*$ ]] || return 1
+    done
+    IFS=: read -r -a before <<<"${halves[0]}"
+    if (( ${#halves[@]} == 1 )); then
+        (( ${#before[@]} == 8 )) || return 1
+    else
+        IFS=: read -r -a after <<<"${halves[1]}"
+        groups=$((${#before[@]} + ${#after[@]}))
+        (( groups < 8 )) || return 1
+        while (( groups < 8 )); do
+            before+=(0)
+            groups=$((groups + 1))
+        done
+    fi
+    printf '%s\n' "${before[@]}" "${after[@]}"
+}
+
+require_ip() {
+    local address=$1 scope
+    if [[ $address == *%* ]]; then
+        scope=${address#*%}
+        [[ -n $scope && $scope != *%* && $address == *:* ]] || die '无效 IPv6 作用域'
+        address=${address%%%*}
+    fi
+    ipv4_valid "$address" || ipv6_groups "$address" >/dev/null || die '监听地址必须是 IP'
+}
+
+ip_is_loopback() {
+    local address=${1%%%*} group
+    local -a groups
+    if ipv4_valid "$address"; then
+        [[ $address == 127.* ]]
+        return
+    fi
+    local expanded
+    expanded=$(ipv6_groups "$address") || return 1
+    mapfile -t groups <<<"$expanded"
+    for group in "${groups[@]:0:7}"; do
+        (( 16#$group == 0 )) || return 1
+    done
+    (( 16#${groups[7]} == 1 ))
+}
+
+normalize_cidr() {
+    local supplied=$1 address prefix expanded group bits result decimal mask
+    local -a groups octets
+    address=${supplied%/*}
+    prefix=${supplied#*/}
+    if ipv4_valid "$address"; then
+        [[ $address != "$supplied" ]] || prefix=32
+        [[ $prefix =~ ^[0-9]{1,2}$ ]] && (( 10#$prefix <= 32 )) || return 1
+        prefix=$((10#$prefix))
+        IFS=. read -r -a octets <<<"$address"
+        decimal=$((10#${octets[0]} << 24 | 10#${octets[1]} << 16 | 10#${octets[2]} << 8 | 10#${octets[3]}))
+        mask=$((0xffffffff << (32 - prefix)))
+        result=$((decimal & mask))
+        printf 'ip %d.%d.%d.%d/%d\n' "$((result >> 24 & 255))" "$((result >> 16 & 255))" \
+            "$((result >> 8 & 255))" "$((result & 255))" "$prefix"
+    else
+        expanded=$(ipv6_groups "$address") || return 1
+        [[ $address != "$supplied" ]] || prefix=128
+        [[ $prefix =~ ^[0-9]{1,3}$ ]] && (( 10#$prefix <= 128 )) || return 1
+        prefix=$((10#$prefix))
+        mapfile -t groups <<<"$expanded"
+        bits=$prefix
+        result=
+        for group in "${groups[@]}"; do
+            if (( bits >= 16 )); then
+                mask=0xffff
+                bits=$((bits - 16))
+            else
+                mask=$((0xffff << (16 - bits)))
+                bits=0
+            fi
+            printf -v group '%x' "$((16#$group & mask))"
+            result+=${result:+:}$group
+        done
+        printf 'ip6 %s/%d\n' "$result" "$prefix"
+    fi
+}
+
+install_tool() (
+    require_root
+    if (( $# > 1 )) || { (( $# == 1 )) && [[ $1 != --replace ]]; }; then
+        usage_error '用法：xrayctl install-tool [--replace]'
+    fi
+
+    local tool_home=/usr/local/lib/xrayctl tool_link=/usr/local/bin/xrayctl
+    local stage= old= lock_fd
+    install -d -m 755 /usr/local/lib /usr/local/bin
+    exec {lock_fd}>/run/lock/xrayctl-tool.lock
+    flock -x "$lock_fd"
+    if [[ -e $tool_home || -L $tool_home || -e $tool_link || -L $tool_link ]]; then
+        [[ ${1:-} == --replace && -d $tool_home && ! -L $tool_home && -f $tool_home/.managed &&
+           -L $tool_link && $(readlink -- "$tool_link") == "$tool_home/bin/xrayctl" ]] ||
+            die '存在其他管理工具，拒绝覆盖'
+    fi
+
+    stage=$(mktemp -d /usr/local/lib/.xrayctl.XXXXXXXX)
+    trap '
+        if [[ -n $old && ! -e $tool_home ]]; then
+            mv -T -- "$old" "$tool_home"
+        fi
+        rm -rf -- "$stage"
+    ' EXIT
+    install -d -m 755 "$stage/bin"
+    install -m 755 -- "$SCRIPT_PATH" "$stage/bin/xrayctl"
+    printf '%s\n' "$VERSION" > "$stage/.managed"
+    chmod 644 "$stage/.managed"
+    chmod 755 "$stage"
+    "$stage/bin/xrayctl" help >/dev/null
+    if [[ -d $tool_home ]]; then
+        old=$(mktemp -d /usr/local/lib/.xrayctl-old.XXXXXXXX)
+        rmdir -- "$old"
+        mv -T -- "$tool_home" "$old"
+    fi
+    mv -T -- "$stage" "$tool_home"
+    if [[ ! -L $tool_link ]] && ! ln -s -- "$tool_home/bin/xrayctl" "$tool_link"; then
+        rm -rf -- "$tool_home"
+        die '无法创建管理工具命令链接'
+    fi
+    if [[ -n $old ]]; then
+        rm -rf -- "$old"
+    fi
+    printf '%s\n' '管理工具已安装。可运行 xrayctl help / xrayctl doctor。'
+)
+
+certificate_command() {
+    local operation=${1:-} name base=$CONF_DIR/certs directory chain= key= stage path email
+    local public_key private_public_key
+    local -a operands=()
+    local -A options=()
+    [[ -n $operation ]] || usage_error '用法：xrayctl cert {list|import|issue|renew}'
+    shift
+    case "$operation" in
+        list)
+            (( $# == 0 )) || usage_error '用法：xrayctl cert list'
+            for path in "$base"/*/fullchain.pem; do
+                [[ -f $path ]] || continue
+                directory=${path%/*}
+                printf '%s\n' "${directory##*/}"
+                openssl x509 -in "$path" -noout -subject -enddate
+            done
+            ;;
+        import)
+            need openssl
+            parse_options '--chain --key' '' "$@"
+            (( ${#operands[@]} == 1 )) || usage_error '用法：xrayctl cert import NAME --chain FILE --key FILE'
+            name=${operands[0]}
+            require_tag "$name"
+            chain=${options[--chain]-}
+            key=${options[--key]-}
+            [[ -f $chain && -f $key ]] || die '请输入可读取的证书链和私钥文件'
+            directory=$base/$name
+            [[ ! -e $directory && ! -L $directory ]] ||
+                die '证书名已存在；续期后导入新名称并修改节点 JSON'
+            install -m 600 -- "$chain" "$WORK/chain.pem"
+            install -m 600 -- "$key" "$WORK/key.pem"
+            openssl x509 -in "$WORK/chain.pem" -noout -checkend 0 >/dev/null
+            public_key=$(openssl x509 -in "$WORK/chain.pem" -noout -pubkey)
+            private_public_key=$(openssl pkey -in "$WORK/key.pem" -passin pass: -pubout)
+            [[ $public_key == "$private_public_key" ]] || die '证书和私钥不匹配'
+            install -d -m 750 -o root -g xray -- "$base"
+            stage=$(mktemp -d "$base/.xrayctl.XXXXXXXX")
+            if ! chown root:xray -- "$stage" || ! chmod 750 -- "$stage" ||
+               ! atomic_copy "$WORK/chain.pem" "$stage/fullchain.pem" 640 xray ||
+               ! atomic_copy "$WORK/key.pem" "$stage/privkey.pem" 640 xray ||
+               ! mv -T -- "$stage" "$directory"; then
+                rm -rf -- "$stage"
+                die '证书导入失败'
+            fi
+            printf '%s\n' '证书已导入。使用节点设置选择该证书。'
+            ;;
+        issue)
+            parse_options '--email' '' "$@"
+            email=${options[--email]-}
+            (( ${#operands[@]} == 1 )) && [[ -n $email ]] ||
+                usage_error '用法：xrayctl cert issue DOMAIN --email EMAIL'
+            [[ ${operands[0]} =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || die '无效域名'
+            need certbot
+            certbot certonly --standalone --non-interactive --agree-tos --email "$email" -d "${operands[0]}"
+            printf '%s\n' '使用 cert import 导入签发结果。'
+            ;;
+        renew)
+            (( $# == 0 )) || { (( $# == 1 )) && [[ $1 == --dry-run ]]; } ||
+                usage_error '用法：xrayctl cert renew [--dry-run]'
+            need certbot
+            certbot renew "$@"
+            printf '%s\n' '导入已续期的证书后可更新节点。'
+            ;;
+        *) usage_error "未知证书操作 $operation" ;;
+    esac
+}
+
+firewall_command() {
+    local operation=${1:-} table=xrayctl_guard exists=no port= network source
+    local -a networks=()
+    [[ -n $operation ]] || usage_error '用法：xrayctl firewall {show|apply|remove}'
+    shift
+    need nft
+    if nft list table inet "$table" >/dev/null 2>&1; then
+        exists=yes
+    fi
+    case "$operation" in
+        show)
+            (( $# == 0 )) || usage_error '用法：xrayctl firewall show'
+            nft list table inet "$table"
+            ;;
+        remove)
+            (( $# == 1 )) && [[ $1 == --yes ]] || usage_error '用法：xrayctl firewall remove --yes'
+            if [[ $exists == yes ]]; then
+                nft delete table inet "$table"
+            fi
+            ;;
+        apply)
+            while (( $# )); do
+                case "$1" in
+                    --allow)
+                        (( $# >= 2 )) || usage_error '--allow 缺少 CIDR'
+                        source=$2
+                        shift 2
+                        ;;
+                    --allow=*) source=${1#*=}; shift ;;
+                    -*)
+                        usage_error "未知选项 $1"
+                        ;;
+                    *)
+                        [[ -z $port ]] || usage_error '请指定一个端口'
+                        require_port "$1"
+                        port=$((10#$1))
+                        shift
+                        continue
+                        ;;
+                esac
+                network=$(normalize_cidr "$source") || die "无效 CIDR：$source"
+                networks+=("$network")
+            done
+            [[ -n $port ]] && (( ${#networks[@]} > 0 )) ||
+                usage_error '用法：xrayctl firewall apply PORT --allow CIDR [--allow CIDR]'
+            (( port != 22 )) || die '拒绝管理默认 SSH 端口'
+            {
+                if [[ $exists == yes ]]; then
+                    printf 'delete table inet %s\n' "$table"
+                fi
+                printf 'add table inet %s\n' "$table"
+                printf 'add chain inet %s input { type filter hook input priority -10; policy accept; }\n' "$table"
+                for network in "${networks[@]}"; do
+                    printf 'add rule inet %s input %s saddr %s tcp dport %s accept\n' \
+                        "$table" "${network%% *}" "${network#* }" "$port"
+                done
+                printf 'add rule inet %s input tcp dport %s drop\n' "$table" "$port"
+            } > "$WORK/nft.rules"
+            nft -c -f "$WORK/nft.rules"
+            nft -f "$WORK/nft.rules"
+            printf '已替换防火墙表 inet %s 的 TCP 端口规则。\n' "$table"
+            ;;
+        *) usage_error "未知防火墙操作 $operation" ;;
+    esac
+}
+
+initial_state() {
+    cat <<'JSON'
+{
+  "schema": 1,
+  "config": {
+    "log": { "loglevel": "warning" },
+    "inbounds": [],
+    "outbounds": [
+      { "tag": "direct", "protocol": "freedom" },
+      { "tag": "block", "protocol": "blackhole" }
+    ],
+    "routing": { "rules": [] }
+  },
+  "disabled_nodes": [],
+  "disabled_users": {},
+  "advertise": {}
+}
+JSON
+}
+
+render_state() {
+    jq -es '
+        def tagged:
+            map(.tag | if type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\\z")
+                       then . else error("无效 tag") end)
+            | if length != (unique | length) then error("重复 tag") else . end;
+        def user_name: if has("email") then .email else .user end;
+        def enabled_users($disabled; $field):
+            if (.settings // {} | has($field)) then
+                .settings[$field] |= (
+                    if length != (map(user_name) | unique | length) then error("重复用户标识") else . end
+                    | map(select(user_name as $name | ($disabled | index($name)) == null))
+                    | if length == 0 then error("启用节点必须至少有一个启用用户；请先禁用节点") else . end
+                )
+            else . end;
+
+        (if length != 1 or .[0].schema != 1 then error("不支持的状态版本") else .[0] end) as $state
+        | $state.config as $config
+        | if ($config.inbounds | type) != "array" or ($config.outbounds | type) != "array"
+          then error("配置需要入站和出站数组") else . end
+        | ($config.inbounds | tagged) as $in
+        | ($config.outbounds | tagged) as $out
+        | if ($out | length) == 0 then error("至少需要一个出站") else . end
+        | if (($state.advertise // {} | keys) - $in | length) != 0
+          then error("无效连接地址引用") else . end
+        | if ($state.disabled_nodes | type) != "array" or ($state.disabled_users | type) != "object"
+          or (($state.disabled_nodes - $in) + (($state.disabled_users | keys) - $in) | length) != 0
+          then error("无效禁用引用") else . end
+        | ($config.routing.rules // []) as $rules
+        | if ($rules | type) != "array" then error("路由规则必须为数组") else . end
+        | $config
+        | .inbounds |= map(
+            .tag as $tag
+            | select(($state.disabled_nodes | index($tag)) == null)
+            | ($state.disabled_users[$tag] // []) as $disabled
+            | enabled_users($disabled; "clients") | enabled_users($disabled; "accounts")
+          )
+        | .routing.rules = ($rules | map(
+            if has("outboundTag") and (.outboundTag as $tag | ($out | index($tag)) == null)
+            then error("路由引用不存在的出站") else . end
+            | if has("inboundTag") then
+                if (.inboundTag | type) != "array" or ((.inboundTag - $in) | length) != 0
+                then error("路由引用不存在的入站") else . end
+                | .inboundTag -= $state.disabled_nodes
+                | select(.inboundTag | length > 0)
+              else . end
+          ))
+    ' -- "$1"
+}
+
+load_private_json() {
+    local source=$1 descriptor mode valid=0
+    [[ -f $source ]] || die 'JSON 文件必须为普通文件且权限不宽于 600'
+    exec {descriptor}<"$source" || die '无法打开 JSON 文件'
+    if [[ -f /proc/self/fd/$descriptor ]] &&
+        mode=$(stat -Lc %a -- "/proc/self/fd/$descriptor") &&
+        (( (8#$mode & 077) == 0 )); then
+        jq -es 'if length == 1 and (.[0] | type) == "object" then .[0]
+                else error("期望一个 JSON 对象") end' <&"$descriptor" && valid=1
+    fi
+    exec {descriptor}<&-
+    (( valid )) || die 'JSON 文件必须为普通文件、权限不宽于 600 且仅包含一个对象'
+}
+
+MANAGER_LOCK_FD=
+
+lock_manager() {
+    [[ -z $MANAGER_LOCK_FD ]] || return 0
+    mkdir -p -m 700 -- "$BASE" || die '无法创建状态目录'
+    [[ ! -L $BASE && ! -L $BASE/lock ]] || die '状态目录或锁文件不能为符号链接'
+    exec {MANAGER_LOCK_FD}>>"$BASE/lock" || die '无法打开状态锁'
+    flock -x "$MANAGER_LOCK_FD" || die '无法锁定管理状态'
+}
+
+require_managed() {
+    [[ -f $STATE && ! -L $STATE ]] || die '尚未安装或不是本工具管理的实例'
+}
+
+service() {
+    local result
+    if systemctl "$@" xray.service; then
+        return 0
+    else
+        result=$?
+    fi
+    case "$1" in
+        start|restart)
+            # A deliberate start or rollback can follow several rapid edits.
+            # Leave automatic unit restarts subject to systemd's rate limit.
+            if [[ $(systemctl show -p Result --value xray.service) == start-limit-hit ]]; then
+                systemctl reset-failed xray.service && systemctl "$@" xray.service
+                return
+            fi
+            ;;
+    esac
+    return "$result"
+}
+
+service_active() {
+    service is-active --quiet
+}
+
+service_healthy() {
+    local attempt
+    for attempt in 1 2 3; do
+        sleep 0.5 || return 1
+        if ! service_active; then
+            printf '错误：服务未保持 active\n' >&2
+            return 1
+        fi
+    done
+}
+
+atomic_copy() {
+    local source=$1 dest=$2 mode=$3 group=${4:-}
+    local dest_dir=${dest%/*} temporary
+    temporary=$(mktemp -- "$dest_dir/.xrayctl.XXXXXXXX") || return
+    if cp -- "$source" "$temporary" &&
+        { [[ -z $group ]] || chgrp -- "$group" "$temporary"; } &&
+        chmod -- "$mode" "$temporary" &&
+        sync -- "$temporary" &&
+        mv -fT -- "$temporary" "$dest" &&
+        sync -- "$dest_dir"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
+validate_config() {
+    local source=$1 directory result=0
+    directory=$(mktemp -d -- "$CONF_DIR/.xrayctl-validate.XXXXXXXX") || return
+    if chgrp -- xray "$directory" && chmod 0750 -- "$directory" &&
+        atomic_copy "$source" "$directory/config.json" 0640 xray; then
+        if XRAY_LOCATION_ASSET=$ASSETS runuser -u xray -- "$CORE" run -test -c "$directory/config.json" \
+            >"$directory/stdout" 2>"$directory/stderr"; then
+            :
+        else
+            result=$?
+            cat -- "$directory/stderr" >&2
+        fi
+    else
+        result=1
+    fi
+    rm -rf -- "$directory" || return 1
+    return "$result"
+}
+
+write_state() {
+    local source=$1 config_render="$WORK/engine-write-config.json"
+    render_state "$source" >"$config_render" &&
+        atomic_copy "$config_render" "$CONFIG" 0640 xray &&
+        atomic_copy "$source" "$STATE" 0600
+}
+
+create_backup() {
+    local source=$1 backup_time nonce backup_id
+    mkdir -p -m 700 -- "$BACKUPS" || return
+    backup_time=$(date -u +%Y%m%dT%H%M%S) || return
+    nonce=$(uuid) || return
+    nonce=${nonce//-/}
+    backup_id=$backup_time-${nonce:0:10}
+    [[ ! -e $BACKUPS/$backup_id.json && ! -L $BACKUPS/$backup_id.json ]] || return 1
+    jq -se 'length == 1 and (.[0] | type) == "object"' -- "$source" >/dev/null &&
+        atomic_copy "$source" "$BACKUPS/$backup_id.json" 0600 &&
+        printf '%s\n' "$backup_id"
+}
+
+# Compare JSON values so changes to presentation or field order are harmless.
+engine_json_equal() {
+    jq -ne --slurpfile expected "$1" --slurpfile observed "$2" '
+        ($expected | length) == 1 and ($observed | length) == 1
+        and ($expected[0] | type) == "object" and $expected[0] == $observed[0]
+    ' >/dev/null
+}
+
+ensure_no_drift() {
+    local config_render="$WORK/engine-drift-render.json"
+    render_state "$STATE" >"$config_render" &&
+        engine_json_equal "$config_render" "$CONFIG" ||
+        die '运行配置被外部修改或无效，拒绝覆盖；请先检查差异'
+}
+
+engine_restore_service() {
+    if [[ $1 == true ]]; then
+        service restart && service_healthy
+    else
+        service stop
+    fi
+}
+
+engine_remove_journal() {
+    rm -f -- "$1" && sync -- "$BASE"
+}
+
+engine_recover_update() {
+    local recovery_spec="$WORK/engine-update-recovery.json"
+    local recovery_files="$WORK/engine-update-recovery-files"
+    local backup_id active member destination mode old_files
+    jq -es '
+        if length == 1 and (.[0] | type) == "object" and (.[0].backup | type) == "string"
+          and (.[0].active | type) == "boolean" and (.[0].files | type) == "array"
+          and (.[0].files | length) > 0
+          and all(.[0].files[]; . == "xray" or . == "geoip.dat" or . == "geosite.dat")
+        then .[0] else error("无效的内核更新事务") end
+    ' -- "$UPDATE_JOURNAL" >"$recovery_spec" || return
+    backup_id=$(jq -r .backup -- "$recovery_spec") || return
+    require_tag "$backup_id"
+    old_files=$BASE/versions/$backup_id
+    active=$(jq -r .active -- "$recovery_spec") || return
+    jq -r '.files[]' -- "$recovery_spec" >"$recovery_files" || return
+    while IFS= read -r member; do
+        [[ -f $old_files/$member && ! -L $old_files/$member ]] || return 1
+        if [[ $member == xray ]]; then
+            destination=$CORE
+            mode=0755
+        else
+            destination=$ASSETS/$member
+            mode=0644
+        fi
+        atomic_copy "$old_files/$member" "$destination" "$mode" || return
+    done <"$recovery_files"
+    engine_restore_service "$active" && engine_remove_journal "$UPDATE_JOURNAL"
+}
+
+recover_transactions() {
+    local old="$WORK/engine-recovery-state.json" active
+    lock_manager
+    if [[ -e $UPDATE_JOURNAL ]]; then
+        engine_recover_update || return
+    fi
+    if [[ -e $JOURNAL ]]; then
+        jq -es 'if length == 1 and (.[0].old | type) == "object" and (.[0].active | type) == "boolean"
+                then .[0].old else error("无效的配置事务") end' -- "$JOURNAL" >"$old" || return
+        active=$(jq -r .active -- "$JOURNAL") || return
+        write_state "$old" &&
+            engine_restore_service "$active" &&
+            engine_remove_journal "$JOURNAL" || return
+    fi
+}
+
+change_state() {
+    local mutator=$1
+    shift
+    local candidate="$WORK/engine-candidate-state.json" candidate_config="$WORK/engine-candidate-config.json"
+    local pending="$WORK/engine-pending.json" backup_id active=false
+    lock_manager
+    require_managed
+    recover_transactions || die '无法恢复中断事务'
+    ensure_no_drift
+    "$mutator" "$STATE" "$@" >"$candidate" || return
+    render_state "$candidate" >"$candidate_config" || return
+    validate_config "$candidate_config" || return
+    if engine_json_equal "$STATE" "$candidate"; then
+        return 0
+    fi
+    backup_id=$(create_backup "$STATE") || die '无法备份当前配置'
+    if service_active; then active=true; fi
+    jq -e --argjson active "$active" '{old: ., active: $active}' -- "$STATE" >"$pending" &&
+        atomic_copy "$pending" "$JOURNAL" 0600 || die '无法持久化配置事务'
+    if atomic_copy "$candidate_config" "$CONFIG" 0640 xray &&
+        atomic_copy "$candidate" "$STATE" 0600 &&
+        { [[ $active == false ]] || { service restart && service_healthy; }; }; then
+        engine_remove_journal "$JOURNAL" || die '无法清理配置事务'
+        printf '配置已提交；备份：%s\n' "$backup_id"
+    else
+        recover_transactions || die '配置提交失败，事务保留，请执行 config recover'
+        die '配置提交失败，已恢复旧配置'
+    fi
+}
+
+engine_restore_snapshot() {
+    local snapshot=$2
+    [[ -f $snapshot && ! -L $snapshot ]] || die '备份不存在'
+    cat -- "$snapshot"
+}
+
+restore_backup() {
+    require_tag "$1"
+    change_state engine_restore_snapshot "$BACKUPS/$1.json"
+}
+
+rollback_config() {
+    local backup_file
+    lock_manager
+    require_managed
+    [[ -d $BACKUPS ]] || die '没有备份'
+    backup_file=$(find "$BACKUPS" -maxdepth 1 -type f -name '*.json' -printf '%T@ %f\n' |
+        sort -nr | sed -n '1s/^[^ ]* //p') || return
+    [[ -n $backup_file ]] || die '没有备份'
+    restore_backup "${backup_file%.json}"
+}
+
+# Official core package installation, updates, and service removal.
+verify_core_bundle() {
+    local version=$1 dest=$2 archive=$3 digest=$4
+    local arch name url zip official actual listing member bytes extracted
+    local -a digests
+
+    [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-\.][A-Za-z0-9.]+)?$ ]] ||
+        die '必须指定 vX.Y.Z 格式的固定版本'
+    if [[ -n $digest && ! $digest =~ ^[[:xdigit:]]{64}$ ]]; then
+        die 'SHA256 必须为 64 位十六进制'
+    fi
+    case $(uname -m) in
+        x86_64) arch=64 ;;
+        aarch64) arch=arm64-v8a ;;
+        *) die '不支持的 CPU 架构' ;;
+    esac
+
+    need unzip sha256sum
+    zip=$dest/bundle.zip
+    if [[ -n $archive ]]; then
+        [[ -n $digest ]] || die '离线包必须提供可信 SHA256'
+        [[ -f $archive ]] || die '离线包必须为普通文件'
+        cp -- "$archive" "$zip" || die '无法读取离线包'
+    else
+        need curl
+        name=Xray-linux-$arch.zip
+        url=https://github.com/XTLS/Xray-core/releases/download/$version/$name
+        core_download "$url" "$zip"
+        core_download "$url.dgst" "$dest/bundle.dgst"
+        official=$(LC_ALL=C awk -F= '
+            {
+                label = toupper($1)
+                sub(/^[[:space:]]+/, "", label)
+                sub(/[[:space:]]+$/, "", label)
+                value = $2
+                sub(/^[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                if (NF == 2 && label ~ /^SHA(2-)?256$/ &&
+                    value ~ /^[[:xdigit:]]+$/ && length(value) == 64)
+                    print tolower(value)
+            }
+        ' "$dest/bundle.dgst") || die '无法读取官方摘要'
+        mapfile -t digests <<<"$official"
+        [[ ${#digests[@]} == 1 && -n ${digests[0]} ]] || die '官方摘要格式不匹配'
+        if [[ -n $digest && ${digest,,} != "${digests[0]}" ]]; then
+            die '固定摘要与官方摘要不符'
+        fi
+        digest=${digests[0]}
+    fi
+
+    # Read the archive on stdin so a path containing newlines cannot affect the hash output.
+    actual=$(sha256sum < "$zip") || die '无法计算 SHA256'
+    [[ ${actual%% *} == "${digest,,}" ]] || die 'SHA256 校验失败'
+
+    for member in xray geoip.dat geosite.dat; do
+        listing=$(LC_ALL=C unzip -Z1 "$zip" "$member") || die "归档成员异常：$member"
+        [[ $listing == "$member" ]] || die "归档成员异常：$member"
+        bytes=$(LC_ALL=C unzip -l "$zip" "$member" | LC_ALL=C awk -v member="$member" '
+            NF == 4 && $1 ~ /^[0-9]+$/ && $4 == member { print $1 }
+        ') || die "无法读取归档成员：$member"
+        [[ $bytes =~ ^[0-9]{1,10}$ ]] && (( 10#$bytes <= 200 * 1024 * 1024 )) ||
+            die "归档成员超过大小限制：$member"
+        # Extract just this exact member, with an additional output-size limit.
+        if ! (ulimit -f 204801 && unzip -p "$zip" "$member" > "$dest/$member"); then
+            die "无法提取归档成员：$member"
+        fi
+        extracted=$(stat -c '%s' -- "$dest/$member") || die "无法读取归档成员：$member"
+        [[ $extracted == "$bytes" ]] || die "归档成员大小不匹配：$member"
+    done
+    chmod 0755 -- "$dest/xray" || die '无法设置内核权限'
+    printf 'SHA256 校验通过：%s\n' "$digest"
+}
+
+core_download() {
+    curl --disable --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 \
+        --output "$2" -- "$1" || die '无法下载官方 Xray 发布文件'
+}
+
+write_service_unit() {
+    cat <<'UNIT_FILE'
+[Unit]
+Description=Xray (managed by xrayctl)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xray
+Group=xray
+UMask=0077
+Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray
+ExecStart=/usr/local/bin/xray run -c /usr/local/etc/xray/config.json
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+UNIT_FILE
+}
+
+install_core() (
+    local version=$1 archive=${2:-} digest=${3:-}
+    local path account uid shell group_gid created_conf= created_assets=
+    local created_core= created_state= created_unit= installed=
+
+    require_root
+    need getent systemctl useradd
+    grep -Eq '^ID=(debian|"debian")$' /etc/os-release && grep -Eq '^VERSION_ID=(13|"13")$' /etc/os-release ||
+        die '本安装器仅支持 Debian 13'
+    lock_manager
+    [[ ! -e $STATE && ! -L $STATE ]] || die '已经安装；请使用 update'
+    for path in "$CORE" "$CONF_DIR" "$ASSETS" "$UNIT"; do
+        [[ ! -e $path && ! -L $path ]] || die '检测到现有 Xray 文件或服务，拒绝覆盖'
+    done
+    [[ -d /run/systemd/system ]] || die '需要运行中的 systemd'
+    if service cat >/dev/null 2>&1; then
+        die '检测到现有 Xray 文件或服务，拒绝覆盖'
+    fi
+    verify_core_bundle "$version" "$WORK" "$archive" "$digest"
+
+    if ! account=$(getent passwd xray); then
+        useradd --system --user-group --no-create-home --shell /usr/sbin/nologin xray ||
+            die '无法创建 xray 服务账户'
+        account=$(getent passwd xray) || die '找不到 xray 服务账户'
+    fi
+    IFS=: read -r _ _ uid _ _ _ shell <<<"$account"
+    [[ $uid =~ ^[1-9][0-9]*$ ]] || die '现有 xray 用户不是专用服务账户'
+    case $shell in
+        /usr/sbin/nologin|/sbin/nologin|/bin/false) ;;
+        *) die '现有 xray 用户不是专用服务账户' ;;
+    esac
+    group_gid=$(getent group xray | cut -d: -f3) || die '找不到 xray 服务组'
+    [[ $group_gid =~ ^[1-9][0-9]*$ ]] || die '找不到有效的 xray 服务组'
+
+    trap '
+        result=$?
+        trap - EXIT
+        if [[ -z $installed ]]; then
+            if [[ -n $created_unit ]]; then
+                service disable --now >/dev/null 2>&1 || true
+                rm -f -- "$UNIT" || true
+            fi
+            if [[ -n $created_state ]]; then
+                rm -f -- "$STATE" || true
+            fi
+            if [[ -n $created_core ]]; then
+                rm -f -- "$CORE" || true
+            fi
+            if [[ -n $created_assets ]]; then
+                rm -rf -- "$ASSETS" || true
+            fi
+            if [[ -n $created_conf ]]; then
+                rm -rf -- "$CONF_DIR" || true
+            fi
+            if [[ -n $created_unit ]]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+        fi
+        exit "$result"
+    ' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    mkdir -p -- "${CONF_DIR%/*}" "${ASSETS%/*}" "${CORE%/*}" "${UNIT%/*}" ||
+        die '无法创建系统安装目录'
+    mkdir -m 0750 -- "$CONF_DIR" || die '无法创建 Xray 配置目录'
+    created_conf=1
+    chown root:xray -- "$CONF_DIR" || die '无法设置 Xray 配置目录权限'
+    mkdir -m 0755 -- "$ASSETS" || die '无法创建 Xray 数据目录'
+    created_assets=1
+    created_core=1
+    atomic_copy "$WORK/xray" "$CORE" 0755 || die '无法安装 Xray 内核'
+    atomic_copy "$WORK/geoip.dat" "$ASSETS/geoip.dat" 0644 || die '无法安装 GeoIP 数据'
+    atomic_copy "$WORK/geosite.dat" "$ASSETS/geosite.dat" 0644 || die '无法安装 GeoSite 数据'
+
+    initial_state > "$WORK/initial-state.json" || die '无法生成初始状态'
+    render_state "$WORK/initial-state.json" > "$WORK/initial-config.json" || die '无法生成初始配置'
+    validate_config "$WORK/initial-config.json" || die 'Xray 初始配置验证失败'
+    created_state=1
+    write_state "$WORK/initial-state.json" || die '无法写入初始配置'
+
+    write_service_unit > "$WORK/xray.service" || die '无法生成 systemd 单元'
+    created_unit=1
+    atomic_copy "$WORK/xray.service" "$UNIT" 0644 || die '无法安装 systemd 单元'
+    systemctl daemon-reload || die 'systemd 重新加载失败'
+    service enable && service start && service_healthy || die 'Xray 服务启用或启动失败'
+    installed=1
+    printf '%s\n' '安装完成；尚未开放任何入站端口。'
+)
+
+core_update_target() {
+    case $1 in
+        xray) printf '%s\n' "$CORE" ;;
+        geoip.dat|geosite.dat) printf '%s/%s\n' "$ASSETS" "$1" ;;
+        *) die '不支持的更新成员' ;;
+    esac
+}
+
+apply_core_update() {
+    local active=$1 member target mode
+    shift
+    for member in "$@"; do
+        target=$(core_update_target "$member") || return
+        mode=0644
+        if [[ $member == xray ]]; then
+            mode=0755
+        fi
+        atomic_copy "$WORK/$member" "$target" "$mode" || return
+    done
+    validate_config "$CONFIG" || return
+    if [[ $active == true ]]; then
+        service restart && service_healthy || return
+    fi
+}
+
+update_core() {
+    local component=$1 version=$2 archive=${3:-} digest=${4:-}
+    local active=false suffix backup member target
+    local -a members=(geoip.dat geosite.dat)
+
+    require_root
+    case $component in
+        core) members=(xray "${members[@]}") ;;
+        geo) ;;
+        tool) die '工具更新使用审核过的本地脚本，不下载远程代码' ;;
+        *) die '无效的更新组件' ;;
+    esac
+    lock_manager
+    require_managed
+    recover_transactions || die '无法恢复中断事务'
+    ensure_no_drift
+    verify_core_bundle "$version" "$WORK" "$archive" "$digest"
+
+    if service_active; then
+        active=true
+    fi
+    suffix=$(uuid) || die '无法生成备份编号'
+    suffix=${suffix//-/}
+    backup=$BASE/versions/$suffix
+    mkdir -m 0700 -p -- "$BASE/versions" && mkdir -m 0700 -- "$backup" ||
+        die '无法创建内核备份目录'
+    for member in "${members[@]}"; do
+        target=$(core_update_target "$member") || die '无法查找更新成员'
+        atomic_copy "$target" "$backup/$member" 0600 || die '无法保存现有内核或数据文件'
+    done
+    jq -n --arg backup "$suffix" --argjson active "$active" \
+        '{backup:$backup, files:$ARGS.positional, active:$active}' --args "${members[@]}" > "$WORK/update.json" ||
+        die '无法生成内核更新日志'
+    atomic_copy "$WORK/update.json" "$UPDATE_JOURNAL" 0600 || die '无法写入内核更新日志'
+
+    if ! apply_core_update "$active" "${members[@]}"; then
+        recover_transactions || die '更新失败，事务保留，请执行 config recover'
+        die '更新失败；已恢复旧文件'
+    fi
+    rm -f -- "$UPDATE_JOURNAL" || die '无法移除已完成的更新日志'
+    sync -- "$BASE" || die '无法同步状态目录'
+    printf '更新完成；旧文件：%s\n' "$backup"
+}
+
+uninstall_core() {
+    local backup
+    require_root
+    lock_manager
+    require_managed
+    recover_transactions || die '无法恢复中断事务'
+    backup=$(create_backup "$STATE") || die '无法备份现有配置'
+    if [[ -e $UNIT || -L $UNIT ]]; then
+        service disable --now || die '无法停用 Xray 服务'
+        rm -- "$UNIT" || die '无法移除 systemd 单元'
+    fi
+    systemctl daemon-reload || die 'systemd 重新加载失败'
+    if service_active; then
+        service stop || die '无法停止 Xray 服务'
+    fi
+    rm -f -- "$CORE" || die '无法移除 Xray 内核'
+    rm -rf -- "$ASSETS" || die '无法移除 Geo 数据目录'
+    printf '%s' "$backup" > "$WORK/uninstalled" || die '无法生成卸载标记'
+    atomic_copy "$WORK/uninstalled" "$BASE/uninstalled" 0600 || die '无法写入卸载标记'
+    printf '已卸载服务和内核，保留配置及备份：%s\n' "$backup"
+}
+
+# JSON definitions shared by the node, user, routing and configuration commands.
+IFS= read -r -d '' NODE_JSON_FILTERS <<'JQ' || true
+def redact:
+  walk(if type == "object" then
+    with_entries(
+      (.key | ascii_downcase) as $key
+      | if ["id","password","pass","privatekey","psk","shortids","shortid",
+            "secret","key","token","users","authorization"] | index($key)
+        then .value = "***" else . end
+    ) else . end);
+def tag_index($tag):
+  map(.tag == $tag) | index(true) // error("不存在：" + $tag);
+def node($tag):
+  .config.inbounds | .[tag_index($tag)];
+def user_field:
+  (if .protocol == "socks" or .protocol == "http" then "accounts" else "clients" end) as $field
+  | if (.settings[$field] | type) == "array" then $field
+    else error("不支持此协议的结构化用户管理，请使用 JSON 编辑") end;
+def user_name: .email // .user;
+def user_index($member): map(user_name == $member) | index(true);
+def member_portion($protocol; $member; $credential; $vision):
+  if $protocol == "vless" or $protocol == "vmess" then
+    {email: $member, id: $credential}
+    | if $vision then .flow = "xtls-rprx-vision" else . end
+  elif $protocol == "trojan" then {email: $member, password: $credential}
+  elif $protocol == "socks" or $protocol == "http" then {user: $member, pass: $credential}
+  else error("此协议仅支持 JSON 编辑") end;
+def advertised_uri($tag; $member):
+  . as $state | node($tag) as $node
+  | ($node | user_field) as $field
+  | ($node.settings[$field] | user_index($member) // error("用户不存在")) as $index
+  | $node.settings[$field][$index] as $user
+  | if ($state.disabled_nodes | index($tag)) != null or
+       (($state.disabled_users[$tag] // []) | index($member)) != null
+    then error("节点或用户已禁用") else . end
+  | ($state.advertise[$tag] // error("先通过 edit --host 设置对外域名/IP")) as $host
+  | if ($host | length) == 0 or ($host | test("[/@?#[:space:]]"))
+    then error("无效主机") else . end
+  | (if ($host | contains(":")) and ($host | startswith("[") | not)
+     then "[" + $host + "]" else $host end) as $endpoint
+  | ($node.port | tostring) as $port
+  | $node.protocol as $protocol
+  | if $protocol == "vless" or $protocol == "trojan" then
+      $node.streamSettings as $stream
+      | if $stream.security != "tls" then error("此安全层请手动导出客户端配置") else . end
+      | ($stream.network // "raw") as $network
+      | {security: "tls", type: (if $network == "raw" then "tcp" else $network end), sni: $host}
+      | if $protocol == "vless" then .encryption = "none" else . end
+      | if $user.flow then .flow = $user.flow else . end
+      | if $network == "ws" then .path = ($stream.wsSettings.path // "/")
+        elif $network == "xhttp" then
+          .path = ($stream.xhttpSettings.path // "/") | .mode = ($stream.xhttpSettings.mode // "auto")
+        else . end
+      | (to_entries | map((.key | @uri) + "=" + (.value | tostring | @uri)) | join("&")) as $query
+      | $protocol + "://" + (($user.id // $user.password // "") | @uri) + "@" +
+        $endpoint + ":" + $port + "?" + $query + "#" + (($tag + "-" + $member) | @uri)
+    elif $protocol == "socks" or $protocol == "http" then
+      (if $protocol == "socks" then "socks5" else "http" end) + "://" +
+      ($user.user | @uri) + ":" + ($user.pass | @uri) + "@" + $endpoint + ":" + $port
+    else error("此协议未提供标准 URL 导出，请使用客户端 JSON") end;
+JQ
+
+node_jq() {
+    local filter=$1
+    shift
+    jq -e "$NODE_JSON_FILTERS
+$filter" "$@"
+}
+
+node_mutate() {
+    local original=$1 filter=$2
+    shift 2
+    node_jq "$filter" "$@" "$original"
+}
+
+# Each command declares its value options and switches. Operands and options are
+# local variables in the caller so no parser state survives across commands.
+parse_options() {
+    local value_options=$1 switches=$2 option value argument
+    shift 2
+    while (($#)); do
+        argument=$1
+        shift
+        case $argument in
+            --)
+                operands+=("$@")
+                break
+                ;;
+            --*)
+                option=${argument%%=*}
+                case " $value_options " in
+                    *" $option "*)
+                        if [[ $argument == *=* ]]; then
+                            value=${argument#*=}
+                        else
+                            (($#)) && [[ $1 != --* ]] || die "缺少参数：$option"
+                            value=$1
+                            shift
+                        fi
+                        options[$option]=$value
+                        continue
+                        ;;
+                esac
+                case " $switches " in
+                    *" $argument "*) options[$argument]=true ;;
+                    *) die "无效参数：$argument" ;;
+                esac
+                ;;
+            *)
+                operands+=("$argument")
+                ;;
+        esac
+    done
+}
+
+node_generate_credential() {
+    local protocol=$1 destination=$2
+    case $protocol in
+        vless|vmess) uuid > "$destination" ;;
+        socks|http|trojan) random_password > "$destination" ;;
+        *) die '此协议仅支持 JSON 编辑' ;;
+    esac
+}
+
+node_add() {
+    local -a operands=()
+    local -A options=()
+    local node_tag protocol port listen user transport vision cert domain path host input disabled
+    parse_options '--protocol --port --listen --user --transport --cert --domain --path --json --host' \
+        '--vision --allow-cleartext --disabled' "$@"
+    [[ ${#operands[@]} == 1 ]] || die '用法：add TAG [选项]'
+    node_tag=${operands[0]}
+    require_tag "$node_tag"
+    protocol=${options[--protocol]-vless}
+    port=${options[--port]-443}
+    listen=${options[--listen]-127.0.0.1}
+    user=${options[--user]-default}
+    transport=${options[--transport]-raw}
+    vision=${options[--vision]-false}
+    cert=${options[--cert]-}
+    domain=${options[--domain]-}
+    path=${options[--path]-/}
+    host=${options[--host]:-$domain}
+    input=${options[--json]-}
+    disabled=${options[--disabled]-false}
+    case $protocol in vless|trojan|vmess|socks|http) ;; *) die '协议需要通过 JSON 导入' ;; esac
+    case $transport in raw|xhttp|ws) ;; *) die '不支持此传输方式' ;; esac
+    require_port "$port"
+
+    if [[ -n $input ]]; then
+        load_private_json "$input" > "$WORK/node.json"
+    else
+        require_tag "$user"
+        require_ip "$listen"
+        case $protocol in
+            socks|http)
+                if [[ ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
+                    die '明文代理仅默认允许回环；私网或加密隧道地址需 --allow-cleartext'
+                fi
+                ;;
+            *)
+                if [[ $transport == xhttp && ($protocol != vless || $vision == true) ]]; then
+                    die 'XHTTP 模板仅支持无 Vision 的 VLESS'
+                fi
+                if [[ $vision == true && ($protocol != vless || $transport != raw) ]]; then
+                    die 'Vision 模板仅允许 VLESS RAW'
+                fi
+                [[ -n $cert && -n $domain ]] || die 'TLS 节点需要 --cert 证书名及 --domain'
+                require_tag "$cert"
+                ;;
+        esac
+        node_generate_credential "$protocol" "$WORK/credential"
+        node_jq '
+            member_portion($protocol; $member; ($credential | rtrimstr("\n")); $vision) as $user
+            | {listen: $listen, port: ($port | tonumber), protocol: $protocol}
+            | if $protocol == "socks" then
+                .settings = {accounts: [$user], auth: "password", udp: false}
+              elif $protocol == "http" then .settings = {accounts: [$user]}
+              else
+                .settings = {clients: [$user]}
+                | if $protocol == "vless" then .settings.decryption = "none" else . end
+                | .streamSettings = {network: $transport, security: "tls", tlsSettings: {
+                    certificates: [{certificateFile: ($cert + "/fullchain.pem"),
+                                    keyFile: ($cert + "/privkey.pem")}]
+                  }}
+                | if $transport == "xhttp" then .streamSettings.xhttpSettings = {path: $path, mode: "auto"}
+                  elif $transport == "ws" then .streamSettings.wsSettings = {path: $path}
+                  else . end
+              end
+        ' -n --arg listen "$listen" --arg port "$port" --arg protocol "$protocol" \
+            --arg member "$user" --rawfile credential "$WORK/credential" --argjson vision "$vision" \
+            --arg transport "$transport" --arg cert "$CONF_DIR/certs/$cert" --arg path "$path" \
+            > "$WORK/node.json"
+    fi
+
+    change_state node_mutate '
+        .config.inbounds += [($inbound[0] | .tag = $tag)]
+        | if $host != "" then .advertise[$tag] = $host else . end
+        | if $disabled then .disabled_nodes += [$tag] else . end
+    ' --arg tag "$node_tag" --slurpfile inbound "$WORK/node.json" --arg host "$host" --argjson disabled "$disabled"
+}
+
+node_edit() {
+    local -a operands=()
+    local -A options=()
+    local input host
+    parse_options '--json --host' '' "$@"
+    [[ ${#operands[@]} == 1 ]] || die '用法：edit TAG --json FILE 或 --host HOST'
+    require_tag "${operands[0]}"
+    input=${options[--json]-}
+    host=${options[--host]-}
+    [[ -n $input || -n $host ]] || die '需要 --json 或 --host'
+    if [[ -n $input ]]; then
+        load_private_json "$input" > "$WORK/node.json"
+    else
+        printf '%s\n' null > "$WORK/node.json"
+    fi
+    change_state node_mutate '
+        (.config.inbounds | tag_index($tag)) as $index
+        | if $inbound[0] != null then
+            .config.inbounds[$index] = ($inbound[0] | .tag = $tag) | del(.disabled_users[$tag])
+          else . end
+        | if $host != "" then .advertise[$tag] = $host else . end
+    ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host"
+}
+
+node_toggle_or_delete() {
+    local operation=$1
+    shift
+    [[ $# == 1 ]] || die "用法：$operation TAG"
+    require_tag "$1"
+    change_state node_mutate '
+        (.config.inbounds | tag_index($tag)) as $index
+        | if $operation == "delete" then
+            del(.config.inbounds[$index], .disabled_users[$tag], .advertise[$tag])
+            | .disabled_nodes -= [$tag]
+          elif $operation == "enable" then .disabled_nodes -= [$tag]
+          elif (.disabled_nodes | index($tag)) == null then .disabled_nodes += [$tag]
+          else . end
+    ' --arg tag "$1" --arg operation "$operation"
+}
+
+node_info() {
+    local -a operands=()
+    local -A options=()
+    parse_options '' '--show-secret' "$@"
+    [[ ${#operands[@]} == 1 ]] || die '用法：info TAG [--show-secret]'
+    require_tag "${operands[0]}"
+    node_jq 'node($tag) | if $show then . else redact end' \
+        --arg tag "${operands[0]}" --argjson show "${options[--show-secret]-false}" "$STATE"
+}
+
+node_url() {
+    local operation=$1
+    shift
+    [[ $# == 2 ]] || die "用法：$operation TAG USER"
+    require_tag "$1"
+    if [[ $operation == qr ]]; then
+        need qrencode
+        node_jq 'advertised_uri($tag; $member)' -rj --arg tag "$1" --arg member "$2" "$STATE" |
+            qrencode -t ANSIUTF8
+    else
+        node_jq 'advertised_uri($tag; $member)' -r --arg tag "$1" --arg member "$2" "$STATE"
+    fi
+}
+
+node_user() {
+    local operation=${1-} node_tag protocol member
+    (($# >= 2)) || die '用法：user add|list|delete|enable|disable TAG [USER]'
+    shift
+    node_tag=$1
+    require_tag "$node_tag"
+    if [[ $operation == list ]]; then
+        [[ $# == 1 ]] || die '用法：user list TAG'
+        node_jq '
+            (.disabled_users[$tag] // []) as $disabled
+            | node($tag) | user_field as $field
+            | .settings[$field] | map(user_name as $name |
+              {user: $name, enabled: (($disabled | index($name)) == null)})
+        ' --arg tag "$node_tag" "$STATE"
+        return
+    fi
+    [[ $# == 2 ]] || die "用法：user $operation TAG USER"
+    member=$2
+    case $operation in
+        add)
+            require_tag "$member"
+            protocol=$(node_jq 'node($tag) | .protocol' -r --arg tag "$node_tag" "$STATE")
+            node_generate_credential "$protocol" "$WORK/credential"
+            ;;
+        delete|enable|disable) : > "$WORK/credential" ;;
+        *) die '无效用户操作' ;;
+    esac
+    change_state node_mutate '
+        (.config.inbounds | tag_index($tag)) as $index
+        | .config.inbounds[$index] as $node
+        | ($node | user_field) as $field
+        | $node.settings[$field] as $users
+        | ($users | user_index($member)) as $user_index
+        | .disabled_users[$tag] //= []
+        | if $operation == "add" then
+            if $user_index != null then error("用户已存在") else . end
+            | ($node.protocol == "vless" and any($users[]; .flow == "xtls-rprx-vision")) as $vision
+            | .config.inbounds[$index].settings[$field] += [
+                member_portion($node.protocol; $member; ($credential | rtrimstr("\n")); $vision)]
+          elif $user_index == null then error("用户不存在")
+          elif $operation == "delete" then
+            del(.config.inbounds[$index].settings[$field][$user_index])
+            | .disabled_users[$tag] -= [$member]
+          elif $operation == "enable" then .disabled_users[$tag] -= [$member]
+          elif (.disabled_users[$tag] | index($member)) == null then .disabled_users[$tag] += [$member]
+          else . end
+    ' --arg tag "$node_tag" --arg member "$member" --arg operation "$operation" \
+        --rawfile credential "$WORK/credential"
+}
+
+node_outbound() {
+    local operation=${1-}
+    (($#)) || die '用法：outbound add|list|edit|delete|default'
+    shift
+    case $operation in
+        list)
+            [[ $# == 0 ]] || die '用法：outbound list'
+            node_jq '.config.outbounds | redact' "$STATE"
+            ;;
+        add|edit)
+            local -a operands=()
+            local -A options=()
+            local input template
+            parse_options '--json --type' '' "$@"
+            [[ ${#operands[@]} == 1 ]] || die "用法：outbound $operation TAG --json FILE 或 --type direct|block"
+            require_tag "${operands[0]}"
+            input=${options[--json]-}
+            template=${options[--type]-}
+            [[ (-n $input && -z $template) || (-z $input && -n $template) ]] ||
+                die '必须且只能指定 --json 或 --type'
+            case $template in
+                '') load_private_json "$input" > "$WORK/outbound.json" ;;
+                direct) printf '%s\n' '{"protocol":"freedom"}' > "$WORK/outbound.json" ;;
+                block) printf '%s\n' '{"protocol":"blackhole"}' > "$WORK/outbound.json" ;;
+                *) die '出站模板必须为 direct 或 block' ;;
+            esac
+            change_state node_mutate '
+                ($outbound[0] | .tag = $tag) as $item
+                | if $operation == "add" then .config.outbounds += [$item]
+                  else .config.outbounds |= (tag_index($tag) as $index | .[$index] = $item) end
+            ' --arg tag "${operands[0]}" --arg operation "$operation" --slurpfile outbound "$WORK/outbound.json"
+            ;;
+        delete|default)
+            [[ $# == 1 ]] || die "用法：outbound $operation TAG"
+            require_tag "$1"
+            change_state node_mutate '
+                .config.outbounds |= (tag_index($tag) as $index | .[$index] as $item
+                    | del(.[$index]) | if $operation == "default" then [$item] + . else . end)
+            ' --arg tag "$1" --arg operation "$operation"
+            ;;
+        *) die '无效出站操作' ;;
+    esac
+}
+
+node_route() {
+    local operation=${1-}
+    (($#)) || die '用法：route add|list|edit|delete|move'
+    shift
+    if [[ $operation == list ]]; then
+        [[ $# == 0 ]] || die '用法：route list'
+        node_jq '(.config.routing.rules // []) | to_entries
+                 | map({index: (.key + 1), rule: (.value | redact)})' "$STATE"
+        return
+    fi
+    local -a operands=()
+    local -A options=()
+    local index=1 destination=1 input
+    case $operation in
+        add|edit)
+            parse_options '--json' '' "$@"
+            if [[ $operation == edit ]]; then
+                [[ ${#operands[@]} == 1 ]] || die '用法：route edit INDEX --json FILE'
+                index=${operands[0]}
+            else
+                [[ ${#operands[@]} == 0 ]] || die '用法：route add --json FILE'
+            fi
+            input=${options[--json]-}
+            [[ -n $input ]] || die '需要 --json FILE'
+            load_private_json "$input" > "$WORK/route.json"
+            ;;
+        delete|move)
+            if [[ $operation == delete ]]; then
+                [[ $# == 1 ]] || die '用法：route delete INDEX'
+            else
+                [[ $# == 2 ]] || die '用法：route move INDEX TO'
+                destination=$2
+            fi
+            index=$1
+            printf '%s\n' null > "$WORK/route.json"
+            ;;
+        *) die '无效路由操作' ;;
+    esac
+    [[ $index =~ ^[0-9]+$ && $destination =~ ^[0-9]+$ ]] || die '规则序号必须为正整数'
+    change_state node_mutate '
+        .config.routing.rules //= []
+        | .config.routing.rules |=
+          (if $operation == "add" then . + [$rule[0]]
+           else
+             (($position | tonumber) - 1) as $index
+             | if $index < 0 or $index >= length then error("规则序号越界")
+               elif $operation == "edit" then .[$index] = $rule[0]
+               elif $operation == "delete" then del(.[$index])
+               else
+                 (($destination | tonumber) - 1) as $to
+                 | if $to < 0 or $to >= length then error("目标序号越界") else . end
+                 | .[$index] as $item | del(.[$index]) | .[:$to] + [$item] + .[$to:]
+               end
+           end)
+    ' --arg operation "$operation" --arg position "$index" --arg destination "$destination" \
+        --slurpfile rule "$WORK/route.json"
+}
+
+node_config() {
+    local scope=$1 operation=${2-}
+    (($# >= 2)) || die "用法：$scope show|$([[ $scope == dns ]] && printf edit || printf import)"
+    shift 2
+    local -a operands=()
+    local -A options=()
+    case "$scope/$operation" in
+        dns/show)
+            [[ $# == 0 ]] || die '用法：dns show'
+            node_jq '(.config.dns // {}) | redact' "$STATE"
+            ;;
+        config/show)
+            parse_options '' '--show-secret' "$@"
+            [[ ${#operands[@]} == 0 ]] || die '用法：config show [--show-secret]'
+            node_jq '.config | if $show then . else redact end' \
+                --argjson show "${options[--show-secret]-false}" "$STATE"
+            ;;
+        dns/edit|config/import)
+            parse_options '--json' '' "$@"
+            [[ ${#operands[@]} == 0 && -n ${options[--json]-} ]] || die "用法：$scope $operation --json FILE"
+            load_private_json "${options[--json]}" > "$WORK/config-input.json"
+            change_state node_mutate '
+                if $scope == "dns" then .config.dns = $input[0]
+                else {schema: 1, config: $input[0], disabled_nodes: [], disabled_users: {}, advertise: {}} end
+            ' --arg scope "$scope" --slurpfile input "$WORK/config-input.json"
+            ;;
+        *) die '无效配置操作' ;;
+    esac
+}
+
+node_command() {
+    local action=$1
+    shift
+    case $action in
+        add) node_add "$@" ;;
+        list)
+            [[ $# == 0 ]] || die '用法：list'
+            node_jq '
+                .disabled_nodes as $disabled | .config.inbounds
+                | map(.tag as $tag | {tag, protocol, listen, port,
+                    enabled: (($disabled | index($tag)) == null)})
+            ' "$STATE"
+            ;;
+        info) node_info "$@" ;;
+        edit) node_edit "$@" ;;
+        delete|enable|disable) node_toggle_or_delete "$action" "$@" ;;
+        url|qr) node_url "$action" "$@" ;;
+        user) node_user "$@" ;;
+        outbound) node_outbound "$@" ;;
+        route) node_route "$@" ;;
+        dns|config) node_config "$action" "$@" ;;
+        *) die '无效节点操作' ;;
+    esac
+}
+
+show_help() {
+    local topic=${1:-}
+    case "$topic" in
+        '')
+            cat <<'HELP'
+Xrayctl 1.0.0  Debian 13 Xray 管理工具
+用法：xrayctl [命令 [参数]]
+
+  安装与更新   install-tool install update uninstall
+  节点与用户   add list info edit delete enable disable user url qr
+  配置与网络   outbound route dns config cert firewall
+  服务与日志   start stop restart status test log
+  备份与恢复   backup backups restore rollback
+  诊断与工具   doctor version port uuid key core
+  帮助与菜单   help menu
+
+直接运行可进入交互菜单。使用 xrayctl help 命令查看具体用法。
+HELP
+            ;;
+        install-tool) printf '用法：xrayctl install-tool [--replace]\n' ;;
+        install) printf '用法：xrayctl install --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
+        update) printf '用法：xrayctl update {core|geo} --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
+        uninstall) printf '用法：xrayctl uninstall --yes\n' ;;
+        add)
+            cat <<'HELP'
+用法：xrayctl add TAG [--json FILE] [--host HOST] [--disabled]
+用法：xrayctl add TAG --protocol {vless|trojan|vmess|socks|http} [--port PORT] [--listen IP]
+                   [--user NAME] [--transport {raw|ws|xhttp}] [--path PATH]
+                   [--cert NAME --domain DOMAIN] [--vision] [--allow-cleartext]
+监听地址默认为 127.0.0.1。XHTTP 可用于 VLESS，Vision 需要 VLESS RAW。
+HELP
+            ;;
+        edit) printf '用法：xrayctl edit TAG [--json FILE] [--host HOST]\n' ;;
+        info) printf '用法：xrayctl info TAG [--show-secret]\n' ;;
+        delete|enable|disable) printf '用法：xrayctl %s TAG\n' "$topic" ;;
+        url|qr) printf '用法：xrayctl %s TAG USER\n' "$topic" ;;
+        user)
+            printf '%s\n' '用法：xrayctl user list TAG' \
+                '用法：xrayctl user {add|delete|enable|disable} TAG USER'
+            ;;
+        outbound)
+            printf '%s\n' '用法：xrayctl outbound {add|edit} TAG {--json FILE|--type direct|--type block}' \
+                '用法：xrayctl outbound {delete|default} TAG' '用法：xrayctl outbound list'
+            ;;
+        route)
+            printf '%s\n' '用法：xrayctl route {list|add --json FILE|edit INDEX --json FILE|delete INDEX|move INDEX TO}'
+            ;;
+        dns) printf '用法：xrayctl dns {show|edit --json FILE}\n' ;;
+        config) printf '用法：xrayctl config {show [--show-secret]|import --json FILE|recover}\n' ;;
+        cert)
+            printf '%s\n' '用法：xrayctl cert list' \
+                '用法：xrayctl cert import NAME --chain FILE --key FILE' \
+                '用法：xrayctl cert issue DOMAIN --email EMAIL' '用法：xrayctl cert renew [--dry-run]'
+            ;;
+        firewall)
+            printf '%s\n' '用法：xrayctl firewall {show|remove --yes}' \
+                '用法：xrayctl firewall apply PORT --allow CIDR [--allow CIDR]'
+            ;;
+        log) printf '用法：xrayctl log [--lines N] [--follow]\n' ;;
+        restore) printf '用法：xrayctl restore BACKUP_ID\n' ;;
+        core) printf '用法：xrayctl core {version|help|uuid|x25519|vlessenc} [参数]\n' ;;
+        key) printf '用法：xrayctl key {x25519|password|shortid}\n' ;;
+        port) printf '用法：xrayctl port PORT\n' ;;
+        help) printf '用法：xrayctl help [命令]\n' ;;
+        menu|version|doctor|list|start|stop|restart|status|test|backup|backups|rollback|uuid)
+            printf '用法：xrayctl %s\n' "$topic"
+            ;;
+        *) usage_error "未知命令 $topic" ;;
+    esac
+}
+
+command_name() {
+    case "$1" in
+        h) printf 'help\n' ;;
+        m) printf 'menu\n' ;;
+        v) printf 'version\n' ;;
+        a) printf 'add\n' ;;
+        ls) printf 'list\n' ;;
+        i) printf 'info\n' ;;
+        e) printf 'edit\n' ;;
+        d) printf 'delete\n' ;;
+        s) printf 'status\n' ;;
+        t) printf 'test\n' ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+doctor() {
+    local utility location system_label
+    IFS= read -r system_label </etc/os-release
+    printf '系统：%s / %s\n' "$(uname -m)" "$system_label"
+    for utility in bash jq curl unzip systemctl runuser openssl ss nft certbot qrencode; do
+        location=$(command -v -- "$utility") || location=未安装
+        printf '%s: %s\n' "$utility" "$location"
+    done
+    if [[ -f $STATE ]]; then printf '管理状态：存在\n'; else printf '管理状态：无\n'; fi
+    if [[ -f $JOURNAL || -f $UPDATE_JOURNAL ]]; then
+        printf '中断事务：True\n'
+    else
+        printf '中断事务：False\n'
+    fi
+    if [[ -f $CONFIG ]]; then printf '运行配置：True\n'; else printf '运行配置：False\n'; fi
+}
+
+require_no_arguments() {
+    local name=$1
+    shift
+    (( $# == 0 )) || usage_error "用法：xrayctl $name"
+}
+
+install_or_update() {
+    local action=$1 component= option version= archive= digest=
+    shift
+    if [[ $action == update ]]; then
+        component=${1:-}
+        [[ $component == core || $component == geo || $component == tool ]] ||
+            usage_error '用法：xrayctl update {core|geo} --version TAG'
+        shift
+        [[ $component != tool ]] || die '使用 install-tool --replace 更新本地管理工具'
+    fi
+    while (( $# )); do
+        option=$1
+        local value
+        if [[ $option == *=* ]]; then
+            value=${option#*=}
+            option=${option%%=*}
+            shift
+        else
+            (( $# >= 2 )) || usage_error "$option 缺少参数"
+            value=$2
+            shift 2
+        fi
+        case "$option" in
+            --version) version=$value ;;
+            --archive) archive=$value ;;
+            --sha256) digest=$value ;;
+            *) usage_error "未知选项 $option" ;;
+        esac
+    done
+    [[ -n $version ]] || usage_error '请用 --version 指定固定内核版本'
+    if [[ $action == install ]]; then
+        install_core "$version" "$archive" "$digest"
+    else
+        update_core "$component" "$version" "$archive" "$digest"
+    fi
+}
+
+show_logs() {
+    local lines=50
+    local -a flags=()
+    while (( $# )); do
+        case "$1" in
+            --follow) flags=(-f); shift ;;
+            --lines)
+                (( $# >= 2 )) || usage_error '--lines 缺少行数'
+                lines=$2
+                shift 2
+                ;;
+            --lines=*) lines=${1#*=}; shift ;;
+            *) usage_error "未知选项 $1" ;;
+        esac
+    done
+    [[ $lines =~ ^0*([0-9]{1,5})$ ]] &&
+        (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 10000 )) ||
+        die '日志行数范围 1–10000'
+    journalctl -u xray.service --no-pager -n "$((10#$lines))" "${flags[@]}"
+}
+
+menu_arguments() {
+    local input=$1 index character word= quote= active=no
+    menu_args=()
+    for (( index=0; index<${#input}; index++ )); do
+        character=${input:index:1}
+        if [[ $character == \\ && $quote != "'" ]]; then
+            index=$((index + 1))
+            (( index < ${#input} )) || return 1
+            word+=${input:index:1}
+            active=yes
+        elif [[ -n $quote ]]; then
+            if [[ $character == "$quote" ]]; then
+                quote=
+            else
+                word+=$character
+            fi
+        elif [[ $character == "'" || $character == '"' ]]; then
+            quote=$character
+            active=yes
+        elif [[ $character == [[:space:]] ]]; then
+            if [[ $active == yes ]]; then
+                menu_args+=("$word")
+                word=
+                active=no
+            fi
+        else
+            word+=$character
+            active=yes
+        fi
+    done
+    [[ -z $quote ]] || return 1
+    if [[ $active == yes ]]; then
+        menu_args+=("$word")
+    fi
+}
+
+menu_add() {
+    local name protocol port address cert domain host answer
+    local -a args
+    read -r -p '节点名：' name || return 0
+    read -r -p '协议 [vless/trojan/vmess/socks/http]：' protocol || return 0
+    read -r -p '端口 [443]：' port || return 0
+    read -r -p '监听地址 [127.0.0.1]：' address || return 0
+    protocol=${protocol:-vless}
+    address=${address:-127.0.0.1}
+    args=(add "$name" --protocol "$protocol" --port "${port:-443}" --listen "$address")
+    case "$protocol" in
+        socks|http)
+            if ! ip_is_loopback "$address"; then
+                read -r -p '只在可信网络中使用明文代理？[yes/N]：' answer || return 0
+                [[ $answer != yes ]] || args+=(--allow-cleartext)
+            fi
+            read -r -p '用于生成链接的地址（可留空）：' host || return 0
+            [[ -z $host ]] || args+=(--host "$host")
+            ;;
+        *)
+            read -r -p '已导入的证书名：' cert || return 0
+            read -r -p '域名：' domain || return 0
+            args+=(--cert "$cert" --domain "$domain")
+            ;;
+    esac
+    read -r -p '确认创建？[yes/N]：' answer || return 0
+    if [[ $answer == yes ]]; then
+        "$BASH" "$SCRIPT_PATH" "${args[@]}" || true
+    fi
+}
+
+interactive_menu() {
+    if [[ ! -t 0 ]]; then
+        show_help
+        return
+    fi
+    local input
+    local -a menu_args
+    printf '%s\n' "Xrayctl $VERSION" \
+        '1. 基础与诊断' '2. 节点' '3. 用户' '4. 配置与网络' \
+        '5. 服务与日志' '6. 安装、更新与备份' '7. 工具' '8. 引导创建节点' '0. 退出' \
+        '可直接输入命令和参数。'
+    while read -r -p 'xrayctl> ' input; do
+        case "$input" in
+            0|exit|quit) return 0 ;;
+            1) printf '%s\n' 'version doctor' ;;
+            2) printf '%s\n' 'add list info edit delete enable disable url qr' ;;
+            3) printf '%s\n' 'user' ;;
+            4) printf '%s\n' 'outbound route dns config cert firewall' ;;
+            5) printf '%s\n' 'start stop restart status log test' ;;
+            6) printf '%s\n' 'install-tool install update backup backups restore rollback uninstall' ;;
+            7) printf '%s\n' 'uuid key port core' ;;
+            8) menu_add ;;
+            *)
+                if ! menu_arguments "$input"; then
+                    printf '%s\n' '输入中的引号或转义符不完整。' >&2
+                elif (( ${#menu_args[@]} )); then
+                    "$BASH" "$SCRIPT_PATH" "${menu_args[@]}" || true
+                fi
+                ;;
+        esac
+    done
+}
+
+main() {
+    local action arg
+    if (( $# == 0 )); then
+        interactive_menu
+        return
+    fi
+    case "$1" in
+        -h|--help) show_help; return ;;
+        -v|--version) printf 'xrayctl %s\n' "$VERSION"; return ;;
+    esac
+    action=$(command_name "$1")
+    shift
+    if [[ $action == help ]]; then
+        show_help "$(command_name "${1:-}")"
+        return
+    fi
+    if [[ $action != core || ${1:-} == --help || ${1:-} == -h ]]; then
+        for arg; do
+            if [[ $arg == -- ]]; then break; fi
+            if [[ $arg == --help || $arg == -h ]]; then
+                show_help "$action"
+                return
+            fi
+        done
+    fi
+    case "$action" in
+        menu)
+            require_no_arguments "$action" "$@"
+            interactive_menu
+            return
+            ;;
+        install-tool)
+            install_tool "$@"
+            return
+            ;;
+        version)
+            require_no_arguments "$action" "$@"
+            printf 'xrayctl %s\n' "$VERSION"
+            if [[ -f $CORE ]]; then "$CORE" version; fi
+            return
+            ;;
+        doctor)
+            require_no_arguments "$action" "$@"
+            doctor
+            return
+            ;;
+        uuid)
+            require_no_arguments "$action" "$@"
+            uuid
+            return
+            ;;
+        port)
+            (( $# == 1 )) || usage_error '用法：xrayctl port PORT'
+            require_port "$1"
+            need ss
+            ss -lntu sport = ":$((10#$1))"
+            return
+            ;;
+        key)
+            (( $# == 1 )) || usage_error '用法：xrayctl key {password|shortid|x25519}'
+            case "$1" in
+                password) random_password 32; return ;;
+                shortid) need openssl; openssl rand -hex 8; return ;;
+                x25519) ;;
+                *) usage_error "未知密钥类型 $1" ;;
+            esac
+            ;;
+        install|update|uninstall|backup|backups|restore|rollback|start|stop|restart|status|test|log|core|\
+        list|add|info|edit|delete|disable|enable|url|qr|user|outbound|route|dns|config|cert|firewall) ;;
+        *) usage_error "未知命令 $action" ;;
+    esac
+
+    require_root
+    need jq flock
+    new_workdir
+    if [[ $action == install ]]; then
+        install_or_update "$action" "$@"
+        return
+    fi
+    require_managed
+    if [[ $action == log ]]; then
+        [[ ! -e $BASE/uninstalled ]] || die "服务已卸载，配置保留；重新安装需手动迁移"
+        show_logs "$@"
+        return
+    fi
+    lock_manager
+    if [[ -e $BASE/uninstalled && $action != backups && $action != backup ]]; then
+        [[ $action == config && ${1:-} == show ]] || die '服务已卸载，配置保留；重新安装需手动迁移'
+    fi
+
+    case "$action" in
+        update) install_or_update "$action" "$@" ;;
+        uninstall)
+            (( $# == 1 )) && [[ $1 == --yes ]] || usage_error '用法：xrayctl uninstall --yes'
+            uninstall_core
+            ;;
+        start|stop|restart)
+            require_no_arguments "$action" "$@"
+            recover_transactions
+            service "$action"
+            if [[ $action != stop ]]; then service_healthy || die '服务未保持 active'; fi
+            ;;
+        status)
+            require_no_arguments "$action" "$@"
+            service status --no-pager
+            ;;
+        test)
+            require_no_arguments "$action" "$@"
+            validate_config "$CONFIG" || die '配置验证失败'
+            printf '%s\n' '配置验证通过'
+            ;;
+        core)
+            case "${1:-}" in
+                version|help|uuid|x25519|vlessenc) "$CORE" "$@" ;;
+                *) die '仅允许 version/help/uuid/x25519/vlessenc' ;;
+            esac
+            ;;
+        key) "$CORE" x25519 ;;
+        cert) certificate_command "$@" ;;
+        firewall) firewall_command "$@" ;;
+        *)
+            if [[ $action == config && ${1:-} == recover ]]; then
+                (( $# == 1 )) || usage_error '用法：xrayctl config recover'
+                recover_transactions
+                printf '%s\n' '恢复检查完成'
+                return
+            fi
+            [[ ! -e $JOURNAL && ! -e $UPDATE_JOURNAL ]] ||
+                die '存在中断事务，先执行 config recover'
+            case "$action" in
+                backup)
+                    require_no_arguments "$action" "$@"
+                    create_backup "$STATE"
+                    ;;
+                backups)
+                    require_no_arguments "$action" "$@"
+                    local backup_path
+                    for backup_path in "$BACKUPS"/*.json; do
+                        [[ -f $backup_path ]] || continue
+                        backup_path=${backup_path##*/}
+                        printf '%s\n' "${backup_path%.json}"
+                    done
+                    ;;
+                restore)
+                    (( $# == 1 )) || usage_error '用法：xrayctl restore BACKUP_ID'
+                    restore_backup "$1"
+                    ;;
+                rollback)
+                    require_no_arguments "$action" "$@"
+                    rollback_config
+                    ;;
+                *) node_command "$action" "$@" ;;
+            esac
+            ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
