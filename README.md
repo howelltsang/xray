@@ -15,7 +15,7 @@ sudo bash xrayctl.sh install-tool
 xrayctl help
 ```
 
-按需安装 `certbot`（签发和续期）、`nftables`（防火墙）和 `qrencode`（终端二维码）。Debian 的 Certbot 自身依赖 Python。脚本由管理员手动安装依赖，并通过相应命令管理防火墙。管理工具升级可继续使用 `bash install.sh --replace`，已有的 Xray 服务和状态由原有路径读取。
+按需安装 `certbot`（签发和续期）、`nftables`（防火墙）和 `qrencode`（终端二维码）。Debian 的 Certbot 自身依赖 Python。直接运行 `bash xrayctl.sh` 可打开菜单。使用 `sudo bash xrayctl.sh install-tool --replace` 更新管理工具，已有的 Xray 服务和状态仍从原路径读取。
 
 ## 2. 安装官方内核
 
@@ -86,7 +86,24 @@ xrayctl add exit-socks --protocol socks --listen 10.50.0.2 --port 1080 --allow-c
 xrayctl url exit-socks default
 ```
 
-线路机：复制 `examples/socks-outbound.json` 到 `/root/exit.json`，`chmod 600 /root/exit.json`，替换地址、用户名与密码。先检查连通性和凭据，随后：
+在线路机上将以下内容保存到 `/root/exit.json`，替换地址、用户名和密码，再执行 `chmod 600 /root/exit.json`。
+
+```json
+{
+  "protocol": "socks",
+  "settings": {
+    "servers": [
+      {
+        "address": "10.50.0.2",
+        "port": 1080,
+        "users": [{"user": "default", "pass": "REPLACE_WITH_GENERATED_PASSWORD"}]
+      }
+    ]
+  }
+}
+```
+
+确认连通性和凭据后，在管理工具中添加该出站。
 
 ```bash
 xrayctl outbound add exit --json /root/exit.json
@@ -96,7 +113,17 @@ xrayctl outbound default exit
 xrayctl route list
 ```
 
-也可使用 `examples/route.json` 针对某个入站单独路由，先替换对应 tag，`chmod 600` 后执行 `xrayctl route add --json FILE`。路由序号从 1 开始；`route move 3 1` 调整顺序。删除仍被路由引用的入站/出站会失败。DNS 用 `xrayctl dns edit --json FILE` 设置，示例为 `examples/dns.json`；DNS 配置不代表所有客户端流量自动防泄漏，必须结合客户端和运行网络实测。
+为单个入站指定出站时，将以下 JSON 保存为权限为 `600` 的文件，替换对应 tag，再执行 `xrayctl route add --json FILE`。
+
+```json
+{"type":"field","inboundTag":["node1"],"outboundTag":"exit"}
+```
+
+路由序号从 1 开始，可用 `xrayctl route move 3 1` 调整顺序。删除仍被路由引用的入站或出站会失败。DNS 配置可保存为权限为 `600` 的文件，再用 `xrayctl dns edit --json FILE` 导入。
+
+```json
+{"servers":["1.1.1.1","8.8.8.8"],"queryStrategy":"UseIPv4"}
+```
 
 高级协议（REALITY、Shadowsocks、Hysteria、WireGuard 等）使用对应版本 Xray 官方原生 JSON，通过 `add --json`、`outbound add --json` 或 `config import --json` 导入，不提供完整引导、密钥组合或 URL 生成器。内核版本决定实际协议支持。完整配置导入会重置禁用/对外地址元数据。VMess 模板不提供 URI 导出。
 
@@ -131,7 +158,7 @@ xrayctl config recover
 xrayctl update core --version vX.Y.Z
 xrayctl update geo --version vX.Y.Z
 # 管理工具源码更新：在已审核的新目录
-bash xrayctl.sh install-tool --replace
+sudo bash xrayctl.sh install-tool --replace
 xrayctl uninstall --yes
 ```
 
@@ -148,15 +175,10 @@ core 更新包括同一发布包的 Geo；geo 更新只更换 Geo。固定版本
 - `/var/lib/xrayctl`：状态、备份、事务日志（0700）
 - `/etc/systemd/system/xray.service`：服务，独立用户和最小能力集，日志使用 journal
 
-## 10. 测试
+## 10. 验证范围
 
-运行引擎测试需要 `zip`，用于在临时目录生成测试归档。
+Debian 13 amd64 容器使用 Xray-core `v26.11.9`、jq 1.7 和 systemd 257，验证了官方内核安装与校验、管理工具替换、更新和卸载、服务启停、备份回滚、证书导入、二维码及 nftables 规则。SOCKS5 和 HTTP 通过认证回环请求，VLESS RAW/Vision、WS、XHTTP、Trojan WS 和 VMess RAW 通过配置校验和 TLS 握手。18 项 Bash 引擎回归测试通过。
 
-```bash
-bash tests/smoke.sh
-bash tests/test_engine.sh
-```
-
-引擎测试使用模拟服务和内核，覆盖配置提交、重复 tag、引用保护、禁用用户、配置漂移、失败回滚、事务恢复、权限及 ZIP 校验。容器联调结果见 `TEST-RESULTS.txt`，VPS 验收项见 `ACCEPTANCE.md`。
+Certbot 签发和续期、TLS 模板与原生 JSON 协议的客户端联调、跨主机及公网 VPS 验收仍待验证。
 
 参考：官方 [Xray 配置文档](https://xtls.github.io/en/config/)、[Xray-core Releases](https://github.com/XTLS/Xray-core/releases)、[官方安装脚本](https://github.com/XTLS/Xray-install)。

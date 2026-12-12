@@ -1,1 +1,0 @@
-{"tag":"exit","protocol":"socks","settings":{"servers":[{"address":"10.50.0.2","port":1080,"users":[{"user":"default","pass":"REPLACE_WITH_GENERATED_PASSWORD"}]}]}}
