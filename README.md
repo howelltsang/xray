@@ -16,7 +16,9 @@
 
 输入 `0` 返回上一级，在主菜单输入 `0` 退出。`?` 重显当前菜单。只浏览菜单可用 `bash xrayctl.sh`，管理操作需要 `sudo`。
 
-节点列表读取当前主机上由 xrayctl 部署的实例。首次使用时，在运行 systemd 的 Debian 13 主机上先用 `9` 部署，再用 `2 → 1` 查看节点。
+交互终端会在同一屏幕中切换菜单和结果页。结果页用 `n`、`p` 翻页，输入 `0` 或直接按 Enter 返回；实时日志用 Ctrl+C 返回。首页显示 Xray 服务状态。`NO_COLOR=1 bash xrayctl.sh` 可关闭颜色，`TERM=dumb bash xrayctl.sh` 可切换为逐行显示。
+
+`2 → 1` 查看当前主机的节点。首次部署前，列表会显示「0 个节点」和一键部署入口。已有初始配置时，空列表会提供创建节点入口。
 
 一键部署适用于裸机或由本脚本管理的初始配置。确认 `yes` 后，向导会按需安装依赖和指定版本的 Xray。TLS 可用已有证书或由 Certbot 签发。自动签发需要域名指向本机且 TCP 80 可达。[Certbot 独立模式](https://eff-certbot.readthedocs.io/en/stable/using.html#standalone)
 

@@ -17,13 +17,25 @@ ASSETS=/usr/local/share/xray
 UNIT=/etc/systemd/system/xray.service
 WORK=
 
+terminal_color_enabled() {
+    [[ -t $1 && -z ${NO_COLOR:-} && -n ${TERM:-} && $TERM != dumb ]]
+}
+
+print_error() {
+    if [[ -t 0 && -t 1 ]] && terminal_color_enabled 2; then
+        printf '\033[1;31m错误：\033[0m%s\n' "$*" >&2
+    else
+        printf '错误：%s\n' "$*" >&2
+    fi
+}
+
 die() {
-    printf '错误：%s\n' "$*" >&2
+    print_error "$@"
     exit 1
 }
 
 usage_error() {
-    printf '错误：%s\n' "$*" >&2
+    print_error "$@"
     exit 2
 }
 
@@ -422,21 +434,26 @@ lock_manager() {
     flock -x "$MANAGER_LOCK_FD" || die '无法锁定管理状态'
 }
 
+management_state() {
+    if [[ -f $STATE && ! -L $STATE ]]; then printf '%s\n' managed
+    elif [[ -e $STATE || -L $STATE ]]; then printf '%s\n' invalid
+    elif [[ -e $BASE/uninstalled || -L $BASE/uninstalled ]]; then printf '%s\n' uninstalled
+    elif [[ -e $JOURNAL || -L $JOURNAL || -e $UPDATE_JOURNAL || -L $UPDATE_JOURNAL ]]; then printf '%s\n' pending
+    elif command -v xray >/dev/null || xray_installation_exists; then printf '%s\n' external
+    else printf '%s\n' fresh
+    fi
+}
+
 require_managed() {
     if [[ -f $STATE && ! -L $STATE ]]; then return 0; fi
-    if [[ -e $STATE || -L $STATE ]]; then
-        die "管理状态文件无效：$STATE"
-    fi
-    if [[ -e $BASE/uninstalled || -L $BASE/uninstalled ]]; then
-        die '检测到保留的卸载状态，请先迁移配置'
-    fi
-    if [[ -e $JOURNAL || -L $JOURNAL || -e $UPDATE_JOURNAL || -L $UPDATE_JOURNAL ]]; then
-        die "检测到中断事务，但缺少管理状态文件：$STATE"
-    fi
-    if command -v xray >/dev/null || xray_installation_exists; then
-        die "检测到现有 Xray 文件或服务，但缺少本工具的管理状态：$STATE。请先确认原有部署方式。"
-    fi
-    die '当前主机尚未部署 Xray。请在运行 systemd 的 Debian 13 主机上选择主菜单 9「一键部署」。'
+    case "$(management_state)" in
+        managed) return 0 ;;
+        invalid) die "管理状态文件无效：$STATE" ;;
+        uninstalled) die '检测到保留的卸载状态，请先迁移配置' ;;
+        pending) die "检测到中断事务，但缺少管理状态文件：$STATE" ;;
+        external) die "检测到现有 Xray 文件或服务，但缺少本工具的管理状态：$STATE。请先确认原有部署方式。" ;;
+        fresh) die '当前主机尚未部署 Xray。请在运行 systemd 的 Debian 13 主机上选择主菜单 9「一键部署」。' ;;
+    esac
 }
 
 service() {
@@ -1917,37 +1934,77 @@ menu_arguments() {
     fi
 }
 
+menu_heading() {
+    printf '\n%s%s%s\n' "${menu_accent:-}" "$1" "${menu_reset:-}"
+    printf '%s────────────────────────────────────────%s\n' "${menu_muted:-}" "${menu_reset:-}"
+}
+
+menu_clear_screen() {
+    if [[ -n ${menu_output:-} ]]; then printf '\033[2J\033[H'; fi
+}
+
+menu_screen() {
+    menu_clear_screen
+    if [[ -n ${menu_path:-} ]]; then
+        printf '%s%s%s' "${menu_muted:-}" "$menu_path" "${menu_reset:-}"
+    fi
+    menu_heading "$1"
+}
+
+menu_item() {
+    printf '  %s%2d.%s %s\n' "${menu_accent:-}" "$1" "${menu_reset:-}" "$2"
+}
+
+menu_read() {
+    local label_text=$1 output_color= reset_color=
+    shift
+    if terminal_color_enabled 2; then
+        output_color=${menu_accent:-}
+        reset_color=${menu_reset:-}
+    fi
+    read -r -p "${output_color}${label_text}${reset_color} " "$@"
+}
+
+menu_confirm() {
+    local menu_accent=${menu_warn:-}
+    menu_read "$@"
+}
+
 menu_tls_transport() {
     local protocol=$1 default_vision=$2 preset=${4:-} transport= path service_name answer
     local -n transport_options=$3
     if [[ $preset == xhttp ]]; then
         transport=4
     else
-        printf '%s\n' '1. RAW' '2. WebSocket' '3. gRPC'
-        if [[ $protocol == vless ]]; then printf '%s\n' '4. XHTTP'; fi
+        menu_screen '传输方式'
+        menu_item 1 RAW
+        menu_item 2 WebSocket
+        menu_item 3 gRPC
+        if [[ $protocol == vless ]]; then menu_item 4 XHTTP; fi
+        menu_item 0 返回
     fi
     while :; do
         if [[ -z $transport ]]; then
-            read -r -p '传输方式 [1]，0 返回：' transport || return 1
+            menu_read '传输方式 [1]：' transport || return 1
         fi
         case "${transport:-1}" in
             1)
                 if [[ $protocol == vless ]]; then
-                    read -r -p "启用 Vision？[默认 $default_vision]：" answer || return 1
+                    menu_read "启用 Vision？[默认 $default_vision]：" answer || return 1
                     [[ ${answer:-$default_vision} != yes ]] || transport_options+=(--vision)
                 fi
                 return 0
                 ;;
             2|4)
                 if [[ $transport != 4 || $protocol == vless ]]; then
-                    read -r -p '传输路径 [/]：' path || return 1
+                    menu_read '传输路径 [/]：' path || return 1
                     if [[ $transport == 2 ]]; then transport=ws; else transport=xhttp; fi
                     transport_options+=(--transport "$transport" --path "${path:-/}")
                     return 0
                 fi
                 ;;
             3)
-                read -r -p 'gRPC 服务名 [节点名]：' service_name || return 1
+                menu_read 'gRPC 服务名 [节点名]：' service_name || return 1
                 if [[ -n $service_name ]] && ! (require_tag "$service_name"); then
                     transport=
                     continue
@@ -1958,7 +2015,7 @@ menu_tls_transport() {
                 ;;
             0) return 2 ;;
         esac
-        printf '%s\n' '请选择列出的传输方式。' >&2
+        print_error '请选择列出的传输方式。'
         transport=
     done
 }
@@ -1966,27 +2023,28 @@ menu_tls_transport() {
 menu_add_protocol() {
     local protocol=$1 security=${2:-tls} preset=${3:-} name port address cert domain host answer target result
     local -a args transport_args=()
-    read -r -p '节点名：' name || return 1
-    read -r -p '端口 [443]：' port || return 1
-    read -r -p '监听地址 [127.0.0.1]：' address || return 1
+    menu_screen '节点设置'
+    menu_read '节点名：' name || return 1
+    menu_read '端口 [443]：' port || return 1
+    menu_read '监听地址 [127.0.0.1]：' address || return 1
     address=${address:-127.0.0.1}
     args=(add "$name" --protocol "$protocol" --port "${port:-443}" --listen "$address")
     case "$protocol/$security" in
         vless/reality)
-            read -r -p 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
-            read -r -p '客户端连接的服务器域名或 IP：' host || return 1
+            menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
+            menu_read '客户端连接的服务器域名或 IP：' host || return 1
             args+=(--security reality --target "$target" --host "$host")
             ;;
         shadowsocks/*)
-            read -r -p '用于生成链接的服务器域名或 IP（可留空）：' host || return 1
+            menu_read '用于生成链接的服务器域名或 IP（可留空）：' host || return 1
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         socks/*|http/*)
             if ! ip_is_loopback "$address"; then
-                read -r -p '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
+                menu_confirm '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
                 [[ $answer != yes ]] || args+=(--allow-cleartext)
             fi
-            read -r -p '用于生成链接的地址（可留空）：' host || return 1
+            menu_read '用于生成链接的地址（可留空）：' host || return 1
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         *)
@@ -1995,14 +2053,14 @@ menu_add_protocol() {
                 [[ $result == 2 ]]
                 return
             }
-            read -r -p '已导入的证书名：' cert || return 1
-            read -r -p '域名：' domain || return 1
+            menu_read '已导入的证书名：' cert || return 1
+            menu_read '域名：' domain || return 1
             args+=("${transport_args[@]}" --cert "$cert" --domain "$domain")
             ;;
     esac
-    read -r -p '确认创建？[yes/N]：' answer || return 1
+    menu_confirm '确认创建？[yes/N]：' answer || return 1
     if [[ $answer == yes ]]; then
-        "$BASH" "$SCRIPT_PATH" "${args[@]}" || true
+        menu_execute '创建节点' "${args[@]}"
     fi
 }
 
@@ -2018,73 +2076,235 @@ menu_add() {
         'VLESS + XHTTP + TLS|menu_add_protocol vless tls xhttp'
 }
 
-menu_run_input() {
-    local input=$1
+menu_empty_nodes() {
+    local context=$1 choice
+    menu_screen '列出节点'
+    printf '\n  0 个节点\n'
+    if [[ $context == fresh ]]; then
+        printf '  首次使用请在运行 systemd 的 Debian 13 主机上部署 Xray。\n\n'
+        menu_item 9 一键部署
+    else
+        printf '  当前配置尚未添加入站节点。\n\n'
+        menu_item 8 引导创建节点
+    fi
+    menu_item 0 返回
+    while menu_read 'xrayctl>' choice; do
+        case "$context/$choice" in
+            fresh/9|fresh/09|fresh/９) menu_deploy || return 1; return 0 ;;
+            managed/8|managed/08|managed/８) menu_add || return 1; return 0 ;;
+            */|*/0|*/00|*/０|*/q|*/exit|*/quit) return 0 ;;
+            *) print_error '请选择本页列出的操作。' ;;
+        esac
+    done
+    return 1
+}
+
+menu_show_result() {
+    local title=$1 status=$2 action=$3 term_rows term_cols available offset index used width height choice page=0 line
+    local -a lines=() starts=(0)
+    if [[ $action == qr ]]; then
+        mapfile -t lines < "$menu_output"
+    else
+        mapfile -t lines < <(sed -E $'s/\x1b\\[[0-?]*[ -/]*[@-~]//g' "$menu_output" |
+            LC_ALL=C tr -d '\000-\010\013-\037\177')
+    fi
+    rm -f -- "$menu_output"
+    while :; do
+        read -r term_rows term_cols < <(stty size 2>/dev/null) || true
+        if [[ ! $term_rows =~ ^[1-9][0-9]*$ ]]; then term_rows=24; fi
+        if [[ ! $term_cols =~ ^[1-9][0-9]*$ ]]; then term_cols=80; fi
+        available=$((term_rows > 8 ? term_rows - 7 : 1))
+        menu_screen "$title"
+        if (( status )); then
+            printf '%s执行失败（退出码 %d）%s\n\n' "$menu_bad" "$status" "$menu_reset"
+        elif (( ${#lines[@]} == 0 )); then
+            printf '%s操作完成%s\n\n' "$menu_ok" "$menu_reset"
+        fi
+        offset=${starts[page]}
+        used=0
+        for (( index=offset; index<${#lines[@]}; index++ )); do
+            line=${lines[index]}
+            if [[ $action == qr ]]; then
+                width=$(printf '%s\n' "$line" | sed -E $'s/\x1b\\[[0-9;]*m//g' | wc -L)
+            else
+                width=$(printf '%s\n' "$line" | wc -L)
+            fi
+            height=$((width > 0 ? (width + term_cols - 1) / term_cols : 1))
+            if (( used > 0 && used + height > available )); then break; fi
+            printf '%s\n' "$line"
+            used=$((used + height))
+        done
+        printf '\n  [0] 返回'
+        if (( page > 0 )); then printf '  [p] 上一页'; fi
+        if (( index < ${#lines[@]} )); then printf '  [n] 下一页'; fi
+        printf '\n'
+        menu_read 'xrayctl>' choice || return 1
+        case "$choice" in
+            ''|0|00|０|q|exit|quit) return 0 ;;
+            n) if (( index < ${#lines[@]} )); then page=$((page + 1)); starts[page]=$index; fi ;;
+            p) if (( page )); then page=$((page - 1)); fi ;;
+        esac
+    done
+}
+
+menu_execute() {
+    local title=$1 action status=0 arg term_rows term_cols plain_output
     shift
-    local -a menu_args
-    if ! menu_arguments "$input"; then
-        printf '%s\n' '输入中的引号或转义符不完整。' >&2
-    elif (( $# + ${#menu_args[@]} )); then
-        "$BASH" "$SCRIPT_PATH" "$@" "${menu_args[@]}" || true
+    action=$(command_name "$1")
+    if (( $# == 1 )); then
+        case "$action" in
+            menu) return 0 ;;
+            list)
+                title='列出节点'
+                if [[ $(management_state) == fresh ]]; then menu_empty_nodes fresh; return; fi
+                ;;
+        esac
+    fi
+    if [[ -z ${menu_output:-} ]]; then
+        if [[ $action == list ]]; then
+            if plain_output=$("$BASH" "$SCRIPT_PATH" "$@"); then
+                if [[ $plain_output == '[]' ]]; then menu_empty_nodes managed; return; fi
+                printf '%s\n' "$plain_output"
+            fi
+        else
+            "$BASH" "$SCRIPT_PATH" "$@" || true
+        fi
+        return
+    fi
+    if [[ $action == log ]]; then
+        for arg; do
+            if [[ $arg == --follow ]]; then
+                menu_screen '实时日志'
+                printf '按 Ctrl+C 停止查看并返回菜单。\n'
+                read -r term_rows term_cols < <(stty size 2>/dev/null) || true
+                if [[ $term_rows =~ ^[1-9][0-9]*$ ]] && (( term_rows >= 10 )); then
+                    printf '\033[6;%dr\033[6;1H' "$term_rows"
+                fi
+                trap ':' INT
+                "$BASH" "$SCRIPT_PATH" "$@" || status=$?
+                trap 'exit 130' INT
+                printf '\033[r'
+                if (( status != 130 )); then menu_read '按 Enter 返回菜单：' arg || return 1; fi
+                return 0
+            fi
+        done
+    fi
+    menu_screen "$title"
+    printf '正在执行…\n'
+    NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null > "$menu_output" 2>&1 || status=$?
+    if [[ $action == list && $status == 0 && $(<"$menu_output") == '[]' ]]; then
+        rm -f -- "$menu_output"
+        menu_empty_nodes managed
+    else
+        menu_show_result "$title" "$status" "$action"
     fi
 }
 
-menu_show_page() {
-    local title=$1 back=$2 item number=1
+menu_run_input() {
+    local heading=$1 input=$2
     shift 2
-    printf '\n%s\n' "$title"
+    local -a menu_args
+    if ! menu_arguments "$input"; then
+        print_error '输入中的引号或转义符不完整。'
+        if [[ -n ${menu_output:-} ]]; then menu_read '按 Enter 返回菜单：' input || return 1; fi
+    elif (( $# + ${#menu_args[@]} )); then
+        menu_execute "$heading" "$@" "${menu_args[@]}"
+    fi
+}
+
+menu_service_summary() {
+    local label color
+    color=${menu_warn:-}
+    if [[ -e $BASE/uninstalled || -L $BASE/uninstalled ]]; then
+        label='已卸载'
+    elif [[ -e $JOURNAL || -L $JOURNAL || -e $UPDATE_JOURNAL || -L $UPDATE_JOURNAL ]]; then
+        label='配置待恢复'
+    elif [[ -f $STATE && ! -L $STATE ]]; then
+        case "$(service show --property=ActiveState --value 2>/dev/null)" in
+            active) label='运行中'; color=${menu_ok:-} ;;
+            inactive) label='已停止' ;;
+            activating) label='启动中' ;;
+            deactivating) label='停止中' ;;
+            failed) label='启动或运行失败'; color=${menu_bad:-} ;;
+            *) label='无法读取服务状态' ;;
+        esac
+    elif [[ -e $STATE || -L $STATE ]]; then
+        label='管理状态无效'
+        color=${menu_bad:-}
+    elif command -v xray >/dev/null || xray_installation_exists; then
+        label='未由 xrayctl 管理'
+    else
+        label='尚未部署'
+        color=${menu_muted:-}
+    fi
+    printf '  Xray 服务  %s%s%s\n\n' "$color" "$label" "${menu_reset:-}"
+}
+
+menu_show_page() {
+    local title=$1 back=$2 parent_path=$3 item number=1
+    shift 3
+    menu_clear_screen
+    if [[ -n $parent_path ]]; then
+        printf '\n%s%s%s' "${menu_muted:-}" "$parent_path" "${menu_reset:-}"
+    fi
+    menu_heading "$title"
+    if [[ -z $parent_path ]]; then menu_service_summary; fi
     for item; do
-        printf '%d. %s\n' "$number" "${item%%|*}"
+        menu_item "$number" "${item%%|*}"
         number=$((number + 1))
     done
-    printf '0. %s\n' "$back"
-    printf '%s\n' '输入数字选择，输入 ? 重显菜单，也可直接输入命令。'
+    printf '\n'
+    menu_item 0 "$back"
+    printf '  %s[?] 重显菜单 · 输入数字或命令%s\n\n' "${menu_muted:-}" "${menu_reset:-}"
 }
 
 # Each entry specifies the label, action, optional argument prompt, and confirmation.
 menu_page() {
-    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer
+    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer notice=
+    local parent_path=${menu_path:-}
+    local menu_path=${parent_path:+$parent_path / }$title
     shift 2
     local -a items=("$@") command_args
     local -a fullwidth=(０ １ ２ ３ ４ ５ ６ ７ ８ ９)
-    menu_show_page "$title" "$back" "${items[@]}"
-    while read -r -p 'xrayctl> ' input; do
+    while :; do
+        menu_show_page "$title" "$back" "$parent_path" "${items[@]}"
+        if [[ -n $notice ]]; then print_error "$notice"; notice=; fi
+        menu_read 'xrayctl>' input || return 1
         choice=$input
         for digit in "${!fullwidth[@]}"; do
             choice=${choice//"${fullwidth[digit]}"/$digit}
         done
         case "$choice" in
             0|00|exit|quit) return 0 ;;
-            '?') menu_show_page "$title" "$back" "${items[@]}" ;;
+            '?') ;;
             [1-9]|0[1-9]|[1-9][0-9])
                 index=$((10#$choice - 1))
                 if (( index >= ${#items[@]} )); then
-                    printf '%s\n' '请选择菜单中的数字。' >&2
+                    notice='请选择菜单中的数字。'
                     continue
                 fi
                 IFS='|' read -r label action prompt confirm <<< "${items[index]}"
                 IFS=' ' read -r -a command_args <<< "$action"
                 if [[ ${command_args[0]} == menu_* ]]; then
                     "${command_args[@]}" || return 1
-                    menu_show_page "$title" "$back" "${items[@]}"
                     continue
                 fi
                 arguments=
+                if [[ -n $prompt || $confirm == yes ]]; then menu_screen "$label"; fi
                 if [[ -n $prompt ]]; then
-                    IFS= read -r -p "$prompt（留空取消）：" arguments || return 1
+                    IFS= menu_read "$prompt（留空取消）：" arguments || return 1
                     [[ $arguments =~ [^[:space:]] ]] || continue
                 fi
                 if [[ $confirm == yes ]]; then
-                    read -r -p "确认执行「$label」？[yes/N]：" answer || return 1
+                    menu_confirm "确认执行「$label」？[yes/N]：" answer || return 1
                     [[ $answer == yes ]] || continue
                 fi
-                menu_run_input "$arguments" "${command_args[@]}"
+                menu_run_input "$label" "$arguments" "${command_args[@]}" || return 1
                 ;;
-            [0-9]*) printf '%s\n' '请选择菜单中的数字。' >&2 ;;
-            *) menu_run_input "$input" ;;
+            [0-9]*) notice='请选择菜单中的数字。' ;;
+            *) menu_run_input '命令结果' "$input" || return 1 ;;
         esac
     done
-    return 1
 }
 
 menu_diagnostics() {
@@ -2303,30 +2523,30 @@ menu_deploy_role() (
         relay) title='线路机'; default_name=entry ;;
         exit) title='落地机'; default_name=exit-node ;;
     esac
-    printf '\n%s\n' "${title}一键部署"
+    menu_screen "${title}一键部署"
     deployment_preflight || return 1
     if [[ ! -e $STATE ]]; then
         install_needed=yes
-        read -r -p 'Xray 内核固定版本 [v26.11.9]：' version || return 1
+        menu_read 'Xray 内核固定版本 [v26.11.9]：' version || return 1
         version=${version:-v26.11.9}
         [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || die '请输入固定版本标签'
     fi
-    read -r -p "节点名 [$default_name]：" name || return 1
+    menu_read "节点名 [$default_name]：" name || return 1
     name=${name:-$default_name}
     require_tag "$name"
 
     if [[ $role == relay ]]; then
         printf '%s\n' '先在落地机完成部署，再粘贴它输出的连接链接。'
-        IFS= read -rs -p '落地机连接链接（输入不回显）：' link || return 1
+        IFS= menu_read '落地机连接链接（输入不回显）：' -s link || return 1
         printf '\n'
         deployment_parse_link "$link" || die '请输入落地机向导生成的 Trojan TLS 或私网 SOCKS5 链接'
         unset link
     fi
     if [[ $role == exit ]]; then
         if [[ $protocol == socks ]]; then
-            read -r -p '本机隧道监听地址：' listen || return 1
+            menu_read '本机隧道监听地址：' listen || return 1
         fi
-        read -r -p '允许连接的线路机来源 IP 或 CIDR：' source || return 1
+        menu_read '允许连接的线路机来源 IP 或 CIDR：' source || return 1
         if [[ $protocol == trojan ]]; then
             case "$source" in
                 *:*) listen=:: ;;
@@ -2338,7 +2558,7 @@ menu_deploy_role() (
         case "$protocol" in
             socks|http) listen=127.0.0.1 ;;
             *)
-                read -r -p '客户端入站监听地址 [0.0.0.0]：' listen || return 1
+                menu_read '客户端入站监听地址 [0.0.0.0]：' listen || return 1
                 listen=${listen:-0.0.0.0}
                 require_ip "$listen"
                 ;;
@@ -2346,28 +2566,28 @@ menu_deploy_role() (
     fi
 
     if [[ $protocol == vless && $security == reality ]]; then
-        read -r -p '监听端口 [443]：' port || return 1
+        menu_read '监听端口 [443]：' port || return 1
         port=${port:-443}
-        read -r -p 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
+        menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
         reality_target_port "$target" >/dev/null || return 1
-        read -r -p '客户端连接的服务器域名或 IP：' host || return 1
+        menu_read '客户端连接的服务器域名或 IP：' host || return 1
         if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
         node_args+=(--security reality --target "$target" --host "$host")
     elif [[ $protocol == shadowsocks ]]; then
-        read -r -p '监听端口 [443]：' port || return 1
+        menu_read '监听端口 [443]：' port || return 1
         port=${port:-443}
         if ip_is_loopback "$listen"; then
-            read -r -p "客户端连接的服务器域名或 IP [$listen]：" host || return 1
+            menu_read "客户端连接的服务器域名或 IP [$listen]：" host || return 1
             host=${host:-$listen}
         else
-            read -r -p '客户端连接的服务器域名或 IP：' host || return 1
+            menu_read '客户端连接的服务器域名或 IP：' host || return 1
         fi
         if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
         node_args+=(--host "$host")
     elif [[ $protocol == socks || $protocol == http ]]; then
         local default_port=1080
         if [[ $protocol == http ]]; then default_port=8080; fi
-        read -r -p "监听端口 [$default_port]：" port || return 1
+        menu_read "监听端口 [$default_port]：" port || return 1
         port=${port:-$default_port}
         if [[ $role != exit ]]; then node_args+=(--host "$listen"); fi
     else
@@ -2379,27 +2599,27 @@ menu_deploy_role() (
             }
             node_args+=("${transport_args[@]}")
         fi
-        read -r -p 'TLS 监听端口 [443]：' port || return 1
+        menu_read 'TLS 监听端口 [443]：' port || return 1
         port=${port:-443}
-        read -r -p 'TLS 域名：' domain || return 1
+        menu_read 'TLS 域名：' domain || return 1
         deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
-        read -r -p '证书 [1 自动签发 / 2 导入文件 / 3 使用已导入证书，默认 1]：' selection || return 1
+        menu_read '证书 [1 自动签发 / 2 导入文件 / 3 使用已导入证书，默认 1]：' selection || return 1
         case "${selection:-1}" in
             1)
                 cert_mode=issue
                 printf '%s\n' '自动签发使用 Let’s Encrypt。域名须解析到本机，TCP 80 须可达且可供 Certbot 使用。'
-                read -r -p 'Let’s Encrypt 联系邮箱：' email || return 1
+                menu_read 'Let’s Encrypt 联系邮箱：' email || return 1
                 [[ $email =~ ^[A-Za-z0-9][^[:space:]@]*@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die '请输入有效邮箱'
                 ;;
             2)
                 cert_mode=import
-                IFS= read -r -p '完整证书链文件路径：' cert_chain || return 1
-                IFS= read -r -p '私钥文件路径：' cert_key || return 1
+                IFS= menu_read '完整证书链文件路径：' cert_chain || return 1
+                IFS= menu_read '私钥文件路径：' cert_key || return 1
                 [[ -f $cert_chain && -r $cert_chain && -f $cert_key && -r $cert_key ]] || die '请输入可读取的证书链和私钥文件'
                 ;;
             3)
                 cert_mode=reuse
-                read -r -p '已导入证书的名称：' cert_name || return 1
+                menu_read '已导入证书的名称：' cert_name || return 1
                 require_tag "$cert_name"
                 [[ -f $CONF_DIR/certs/$cert_name/fullchain.pem && -f $CONF_DIR/certs/$cert_name/privkey.pem ]] ||
                     die '找不到该名称的已导入证书'
@@ -2409,6 +2629,7 @@ menu_deploy_role() (
     fi
     require_port "$port"
 
+    menu_screen '部署预览'
     packages=$(deployment_packages "$cert_mode" "$install_needed") || return 1
     if [[ -n $packages ]]; then
         mapfile -t package_list <<< "$packages"
@@ -2418,12 +2639,17 @@ menu_deploy_role() (
         printf '将部署 Xray 内核 %s 并启用服务。\n' "$version"
     fi
     if [[ $cert_mode == issue ]]; then
-        printf '%s\n' '继续即同意 Let’s Encrypt 服务条款并申请证书。'
+        printf '%s注意：%s继续即同意 Let’s Encrypt 服务条款并申请证书。\n' "${menu_warn:-}" "${menu_reset:-}"
     fi
     printf '将创建节点 %s，监听 %s 的 TCP %s 端口。\n' "$name" "$listen" "$port"
-    read -r -p '开始部署？[yes/N]：' answer || return 1
+    menu_confirm '开始部署？[yes/N]：' answer || return 1
     [[ $answer == yes ]] || return 0
 
+    if [[ -n ${menu_output:-} ]]; then
+        menu_screen '正在部署'
+        printf '正在安装或配置 Xray，完成后将显示结果。\n'
+        exec </dev/null > "$menu_output" 2>&1
+    fi
     if (( ${#package_list[@]} )); then
         need apt-get
         apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -- "${package_list[@]}" ||
@@ -2454,15 +2680,25 @@ menu_deploy_role() (
     if ! service_active; then "$BASH" "$SCRIPT_PATH" start || return 1; fi
     "$BASH" "$SCRIPT_PATH" "${args[@]}" || return 1
     if [[ $protocol == vmess ]]; then
-        printf '部署完成。VMess 的客户端参数可通过 bash xrayctl.sh info %s --show-secret 查看。\n' "$name"
+        printf '%s部署完成。%sVMess 的客户端参数可通过 bash xrayctl.sh info %s --show-secret 查看。\n' \
+            "${menu_ok:-}" "${menu_reset:-}" "$name"
         return 0
     fi
-    printf '%s\n' '部署完成。连接链接含认证凭据，请妥善保管。'
+    printf '%s部署完成。%s连接链接含认证凭据，请妥善保管。\n' "${menu_ok:-}" "${menu_reset:-}"
     "$BASH" "$SCRIPT_PATH" url "$name" default || printf '%s\n' '可在节点菜单中重新导出连接链接。' >&2
 )
 
 menu_deploy_wizard() {
-    menu_deploy_role "$@" || true
+    local status=0 choice
+    menu_deploy_role "$@" || status=$?
+    if [[ -n ${menu_output:-} ]]; then
+        if [[ -f $menu_output ]]; then
+            menu_show_result '部署结果' "$status" deploy || return 1
+        elif (( status )); then
+            menu_read '按 Enter 返回菜单：' choice || return 1
+        fi
+    fi
+    return 0
 }
 
 menu_deploy_protocol() {
@@ -2495,10 +2731,38 @@ menu_deploy() {
         '落地机|menu_deploy_protocol exit'
 }
 
+menu_restore_terminal() {
+    if [[ -n $screen_mode ]]; then stty "$screen_mode" 2>/dev/null || true; fi
+    printf '\033[0m\033[r%s' "$screen_leave"
+    rm -rf -- "$menu_workspace"
+}
+
 interactive_menu() {
     if [[ ! -t 0 ]]; then
         show_help
         return
+    fi
+    local menu_path= menu_accent= menu_muted= menu_warn= menu_ok= menu_bad= menu_reset= menu_output=
+    local screen_enter screen_leave screen_mode menu_workspace
+    if terminal_color_enabled 1; then
+        menu_accent=$'\e[1;36m'
+        menu_muted=$'\e[2m'
+        menu_warn=$'\e[33m'
+        menu_ok=$'\e[32m'
+        menu_bad=$'\e[1;31m'
+        menu_reset=$'\e[0m'
+    fi
+    if [[ -t 1 && -t 2 && -n ${TERM:-} && $TERM != dumb ]] &&
+       screen_enter=$(tput smcup 2>/dev/null) && [[ -n $screen_enter ]] &&
+       screen_leave=$(tput rmcup 2>/dev/null) && [[ -n $screen_leave ]] &&
+       menu_workspace=$(mktemp -d /tmp/xrayctl-menu.XXXXXXXX); then
+        screen_mode=$(stty -g 2>/dev/null) || screen_mode=
+        menu_output=$menu_workspace/output
+        trap menu_restore_terminal EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        printf '%s' "$screen_enter"
     fi
     menu_page "Xrayctl $VERSION" '退出' \
         '基础与诊断|menu_diagnostics' \
@@ -2510,6 +2774,10 @@ interactive_menu() {
         '工具|menu_tools' \
         '引导创建节点|menu_add' \
         '一键部署|menu_deploy' || true
+    if [[ -n $menu_output ]]; then
+        menu_restore_terminal
+        trap - EXIT INT TERM HUP
+    fi
 }
 
 main() {
