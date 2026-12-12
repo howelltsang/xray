@@ -60,7 +60,7 @@ random_password() {
 }
 
 new_workdir() {
-    WORK=$(mktemp -d /tmp/xrayctl.XXXXXXXX)
+    WORK=$(mktemp -d /tmp/xrayctl.XXXXXXXX) || die '无法创建临时工作目录'
     trap 'rm -rf -- "$WORK"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -181,8 +181,8 @@ normalize_cidr() {
 
 certificate_command() {
     local operation=${1:-} name base=$CONF_DIR/certs directory chain= key= stage path email
-    local public_key private_public_key
-    local -a operands=()
+    local public_key private_public_key cert_names domain
+    local -a operands=() issue_args=()
     local -A options=()
     [[ -n $operation ]] || usage_error '用法：bash xrayctl.sh cert {list|import|issue|renew}'
     shift
@@ -226,13 +226,29 @@ certificate_command() {
             printf '%s\n' '证书已导入。使用节点设置选择该证书。'
             ;;
         issue)
-            parse_options '--email' '' "$@"
+            parse_options '--email --name' '' "$@"
             email=${options[--email]-}
             (( ${#operands[@]} == 1 )) && [[ -n $email ]] ||
-                usage_error '用法：bash xrayctl.sh cert issue DOMAIN --email EMAIL'
-            [[ ${operands[0]} =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || die '无效域名'
+                usage_error '用法：bash xrayctl.sh cert issue DOMAIN --email EMAIL [--name NAME]'
+            domain=${operands[0]}
+            [[ $domain =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || die '无效域名'
             need certbot
-            certbot certonly --standalone --non-interactive --agree-tos --email "$email" -d "${operands[0]}"
+            if [[ ${options[--name]+set} ]]; then
+                name=${options[--name]}
+                require_tag "$name"
+                directory=/etc/letsencrypt/live/$name
+                path=/etc/letsencrypt/renewal/$name.conf
+                if [[ -e $directory || -L $directory || -e $path || -L $path ]]; then
+                    need openssl
+                    cert_names=$(openssl x509 -in "$directory/cert.pem" -noout -ext subjectAltName) ||
+                        die '已有同名 Certbot 证书但无法读取，请选择其他名称'
+                    read -r cert_names <<< "${cert_names##*$'\n'}"
+                    [[ ${cert_names,,} == "dns:${domain,,}" ]] ||
+                        die '已有同名 Certbot 证书的域名不同，请选择其他名称'
+                fi
+                issue_args=(--config-dir /etc/letsencrypt --cert-name "$name" --keep-until-expiring)
+            fi
+            certbot certonly --standalone --non-interactive --agree-tos --email "$email" -d "$domain" "${issue_args[@]}"
             printf '%s\n' '使用 cert import 导入签发结果。'
             ;;
         renew)
@@ -737,24 +753,75 @@ WantedBy=multi-user.target
 UNIT_FILE
 }
 
+require_install_system() {
+    grep -Eq '^ID=(debian|"debian")$' /etc/os-release && grep -Eq '^VERSION_ID=(13|"13")$' /etc/os-release ||
+        die '本安装器仅支持 Debian 13'
+    [[ -d /run/systemd/system ]] || die '需要运行中的 systemd'
+}
+
+require_unused_install_paths() {
+    local path
+    for path in "$CORE" "$CONF_DIR" "$ASSETS" "$UNIT"; do
+        [[ ! -e $path && ! -L $path ]] || die '检测到现有 Xray 文件或服务，拒绝覆盖'
+    done
+    if service cat >/dev/null 2>&1; then
+        die '检测到现有 Xray 文件或服务，拒绝覆盖'
+    fi
+}
+
+deployment_preflight() (
+    require_root
+    need systemctl
+    require_install_system
+    [[ ! -L $BASE && ( ! -e $BASE || -d $BASE ) && ! -L $BASE/lock &&
+       ( ! -e $BASE/lock || -f $BASE/lock ) ]] || die '无效的状态目录或锁文件'
+    [[ ! -e $BASE/uninstalled && ! -L $BASE/uninstalled ]] || die '检测到保留的卸载状态；请先迁移配置'
+    [[ ! -e $JOURNAL && ! -L $JOURNAL && ! -e $UPDATE_JOURNAL && ! -L $UPDATE_JOURNAL ]] ||
+        die '存在中断事务，先执行 config recover'
+    if [[ ! -e $STATE && ! -L $STATE ]]; then
+        require_unused_install_paths
+        return
+    fi
+
+    require_managed
+    [[ -f $CORE && -x $CORE && ! -L $CORE &&
+       -d $CONF_DIR && ! -L $CONF_DIR && -f $CONFIG && ! -L $CONFIG &&
+       -d $ASSETS && ! -L $ASSETS &&
+       -f $ASSETS/geoip.dat && ! -L $ASSETS/geoip.dat &&
+       -f $ASSETS/geosite.dat && ! -L $ASSETS/geosite.dat &&
+       -f $UNIT && ! -L $UNIT ]] || die '管理实例的核心、配置或 systemd 服务文件不完整'
+    if command -v jq >/dev/null; then
+        engine_json_equal "$STATE" <(initial_state) ||
+            die '部署向导仅适用于初始配置；请用节点、出站和路由命令管理已有配置'
+        engine_json_equal "$CONFIG" <(render_state "$STATE") ||
+            die '运行配置被外部修改或无效，拒绝覆盖'
+    fi
+)
+
+deployment_packages() {
+    local cert_mode=$1 install_needed=$2
+    if ! command -v jq >/dev/null; then printf 'jq\n'; fi
+    if ! command -v flock >/dev/null || ! command -v runuser >/dev/null; then printf 'util-linux\n'; fi
+    if ! command -v openssl >/dev/null; then printf 'openssl\n'; fi
+    if [[ $install_needed == yes ]]; then
+        if ! command -v curl >/dev/null; then printf 'curl\n'; fi
+        if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then printf 'ca-certificates\n'; fi
+        if ! command -v unzip >/dev/null; then printf 'unzip\n'; fi
+    fi
+    if [[ $cert_mode == issue ]] && ! command -v certbot >/dev/null; then printf 'certbot\n'; fi
+}
+
 install_core() (
     local version=$1 archive=${2:-} digest=${3:-}
-    local path account uid shell group_gid created_conf= created_assets=
+    local account uid shell group_gid created_conf= created_assets=
     local created_core= created_state= created_unit= installed=
 
     require_root
     need getent systemctl useradd
-    grep -Eq '^ID=(debian|"debian")$' /etc/os-release && grep -Eq '^VERSION_ID=(13|"13")$' /etc/os-release ||
-        die '本安装器仅支持 Debian 13'
+    require_install_system
     lock_manager
     [[ ! -e $STATE && ! -L $STATE ]] || die '已经安装；请使用 update'
-    for path in "$CORE" "$CONF_DIR" "$ASSETS" "$UNIT"; do
-        [[ ! -e $path && ! -L $path ]] || die '检测到现有 Xray 文件或服务，拒绝覆盖'
-    done
-    [[ -d /run/systemd/system ]] || die '需要运行中的 systemd'
-    if service cat >/dev/null 2>&1; then
-        die '检测到现有 Xray 文件或服务，拒绝覆盖'
-    fi
+    require_unused_install_paths
     verify_core_bundle "$version" "$WORK" "$archive" "$digest"
 
     if ! account=$(getent passwd xray); then
@@ -1069,17 +1136,22 @@ private_network_prefix() {
 }
 
 exit_allowed_source() {
-    local listen=$1 source=$2 network family cidr minimum
+    local listen=$1 source=$2 protocol=$3 network family cidr minimum
     require_ip "$listen"
-    [[ $listen != *%* ]] && private_network_prefix "$listen" >/dev/null ||
-        die '落地机须监听加密隧道上的私网 IPv4 或 IPv6 ULA 地址'
+    [[ $listen != *%* ]] || die '落地机监听地址不能使用 IPv6 作用域'
     network=$(normalize_cidr "$source") || die '无效的线路机来源 IP 或 CIDR'
     family=${network%% *}
     cidr=${network#* }
-    minimum=$(private_network_prefix "${cidr%/*}") || die '来源须为私网 IPv4 或 IPv6 ULA 地址段'
-    (( ${cidr##*/} >= minimum )) || die '来源 CIDR 超出私网地址段'
     [[ ( $family == ip && $listen != *:* ) || ( $family == ip6 && $listen == *:* ) ]] ||
         die '来源和监听地址须使用相同 IP 版本'
+    if [[ $protocol == socks ]]; then
+        private_network_prefix "$listen" >/dev/null ||
+            die '落地机须监听加密隧道上的私网 IPv4 或 IPv6 ULA 地址'
+        minimum=$(private_network_prefix "${cidr%/*}") || die '来源须为私网 IPv4 或 IPv6 ULA 地址段'
+        (( ${cidr##*/} >= minimum )) || die '来源 CIDR 超出私网地址段'
+    else
+        (( ${cidr##*/} > 0 )) || die 'TLS 落地机须限制线路机来源，不能允许所有地址'
+    fi
     printf '%s\n' "$cidr"
 }
 
@@ -1094,7 +1166,7 @@ node_configure() {
     local switches='--vision --allow-cleartext --disabled'
     case "$mode" in
         relay) value_options+=' --upstream' ;;
-        exit) value_options='--listen --port --user --source'; switches= ;;
+        exit) value_options='--listen --port --user --source --cert --domain'; switches= ;;
     esac
     parse_options "$value_options" "$switches" "$@"
     if [[ ${#operands[@]} != 1 ]]; then
@@ -1126,10 +1198,16 @@ node_configure() {
         exit)
             [[ -n ${options[--listen]-} && -n ${options[--source]-} ]] ||
                 usage_error '落地机初始化需要 --listen IP 和 --source IP/CIDR'
-            source=$(exit_allowed_source "$listen" "${options[--source]}") || return
-            protocol=socks
-            port=${options[--port]-1080}
-            host=$listen
+            if [[ ${options[--cert]+set} || ${options[--domain]+set} ]]; then
+                [[ -n $cert && -n $domain ]] || usage_error 'TLS 落地机需要同时指定 --cert 和 --domain'
+                [[ $domain =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || die '无效域名'
+                protocol=trojan
+            else
+                protocol=socks
+                port=${options[--port]-1080}
+                host=$listen
+            fi
+            source=$(exit_allowed_source "$listen" "${options[--source]}" "$protocol") || return
             ;;
     esac
     case $protocol in vless|trojan|vmess|socks|http) ;; *) die '协议需要通过 JSON 导入' ;; esac
@@ -1498,14 +1576,15 @@ HELP
             cat <<'HELP'
 用法：bash xrayctl.sh init standalone TAG [add 选项]
 用法：bash xrayctl.sh init relay TAG --upstream FILE [add 选项]
-用法：bash xrayctl.sh init exit TAG --listen IP --source IP/CIDR [--port PORT] [--user USER]
+用法：bash xrayctl.sh init exit TAG --listen IP --source IP/CIDR [--cert NAME --domain DOMAIN] [--port PORT] [--user USER]
 
 安装内核后，在初始配置上任选一种模板。
 standalone 创建入站，沿用默认直连出站。add 选项见 help add。
 relay 创建入站和上游出站，只将该入站的流量发往上游。
       FILE 为权限不宽于 600 的原生出站 JSON。普通 SOCKS 上游须经加密隧道。
-exit 在加密隧道的私网地址创建认证 SOCKS5，限制来源后直连，默认 TCP 1080。
-     需要限制主机 TCP 连接时，可另用 firewall apply。
+exit 设定源地址限制。提供证书名和域名时创建 Trojan TLS，默认 TCP 443。
+     不提供证书时，在加密隧道的私网地址创建认证 SOCKS5，默认 TCP 1080。
+     可用 firewall apply 同时限制主机 TCP 连接。
 HELP
             ;;
         add)
@@ -1537,7 +1616,7 @@ HELP
         cert)
             printf '%s\n' '用法：bash xrayctl.sh cert list' \
                 '用法：bash xrayctl.sh cert import NAME --chain FILE --key FILE' \
-                '用法：bash xrayctl.sh cert issue DOMAIN --email EMAIL' '用法：bash xrayctl.sh cert renew [--dry-run]'
+                '用法：bash xrayctl.sh cert issue DOMAIN --email EMAIL [--name NAME]' '用法：bash xrayctl.sh cert renew [--dry-run]'
             ;;
         firewall)
             printf '%s\n' '用法：bash xrayctl.sh firewall {show|remove --yes}' \
@@ -1744,22 +1823,29 @@ menu_show_page() {
 
 # Each entry specifies the label, action, optional argument prompt, and confirmation.
 menu_page() {
-    local title=$1 back=$2 input label action prompt confirm arguments answer
+    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer
     shift 2
     local -a items=("$@") command_args
+    local -a fullwidth=(０ １ ２ ３ ４ ５ ６ ７ ８ ９)
     menu_show_page "$title" "$back" "${items[@]}"
     while read -r -p 'xrayctl> ' input; do
-        case "$input" in
-            0|exit|quit) return 0 ;;
+        choice=$input
+        for digit in "${!fullwidth[@]}"; do
+            choice=${choice//"${fullwidth[digit]}"/$digit}
+        done
+        case "$choice" in
+            0|00|exit|quit) return 0 ;;
             '?') menu_show_page "$title" "$back" "${items[@]}" ;;
-            [1-9]|[1-9][0-9])
-                if (( input > ${#items[@]} )); then
+            [1-9]|0[1-9]|[1-9][0-9])
+                index=$((10#$choice - 1))
+                if (( index >= ${#items[@]} )); then
                     printf '%s\n' '请选择菜单中的数字。' >&2
                     continue
                 fi
-                IFS='|' read -r label action prompt confirm <<< "${items[input-1]}"
-                if [[ $action == menu_* ]]; then
-                    "$action" || return 1
+                IFS='|' read -r label action prompt confirm <<< "${items[index]}"
+                IFS=' ' read -r -a command_args <<< "$action"
+                if [[ ${command_args[0]} == menu_* ]]; then
+                    "${command_args[@]}" || return 1
                     menu_show_page "$title" "$back" "${items[@]}"
                     continue
                 fi
@@ -1772,7 +1858,6 @@ menu_page() {
                     read -r -p "确认执行「$label」？[yes/N]：" answer || return 1
                     [[ $answer == yes ]] || continue
                 fi
-                IFS=' ' read -r -a command_args <<< "$action"
                 menu_run_input "$arguments" "${command_args[@]}"
                 ;;
             [0-9]*) printf '%s\n' '请选择菜单中的数字。' >&2 ;;
@@ -1903,11 +1988,247 @@ menu_tools() {
         '生成 VLESS 加密配置|core vlessenc'
 }
 
-menu_initialize() {
-    menu_page '部署初始化' '返回' \
-        '独立节点|init standalone|节点名与 add 选项（如 node1 --cert tls1 --domain proxy.example.com）|yes' \
-        '线路机|init relay|节点名 --upstream FILE 与 add 选项|yes' \
-        '落地机|init exit|节点名 --listen 隧道地址 --source 线路机 IP/CIDR [--port PORT] [--user USER]|yes'
+deployment_domain_valid() {
+    local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    [[ ${#1} -le 253 && $1 =~ ^$label(\.$label)+$ ]] && ! ipv4_valid "$1"
+}
+
+deployment_parse_link() {
+    local link=$1 query
+    local trojan='^trojan://([A-Za-z0-9_-]+)@([A-Za-z0-9.-]+):([0-9]+)\?([^#]+)(#[A-Za-z0-9_.-]+)?$'
+    local socks='^socks5://([A-Za-z0-9_.-]+):([A-Za-z0-9_-]+)@(\[[0-9A-Fa-f:.]+\]|[0-9.]+):([0-9]+)$'
+    if [[ $link =~ $trojan ]]; then
+        upstream_protocol=trojan
+        upstream_password=${BASH_REMATCH[1]}
+        upstream_host=${BASH_REMATCH[2]}
+        upstream_port=${BASH_REMATCH[3]}
+        query="&${BASH_REMATCH[4]}&"
+        deployment_domain_valid "$upstream_host" &&
+            [[ $query == *'&security=tls&'* && $query == *'&type=tcp&'* && $query == *"&sni=$upstream_host&"* ]] || return 1
+    elif [[ $link =~ $socks ]]; then
+        upstream_protocol=socks
+        upstream_user=${BASH_REMATCH[1]}
+        upstream_password=${BASH_REMATCH[2]}
+        upstream_host=${BASH_REMATCH[3]}
+        upstream_port=${BASH_REMATCH[4]}
+        upstream_host=${upstream_host#\[}
+        upstream_host=${upstream_host%\]}
+        private_network_prefix "$upstream_host" >/dev/null || return 1
+        (require_ip "$upstream_host") || return 1
+    else
+        return 1
+    fi
+    (require_port "$upstream_port") || return 1
+    upstream_port=$((10#$upstream_port))
+}
+
+deployment_write_upstream() {
+    local protocol=$1 address=$2 port=$3 user=$4
+    jq -n --arg protocol "$protocol" --arg address "$address" --argjson port "$port" \
+        --arg user "$user" --rawfile password "$WORK/upstream-password" '
+        if $protocol == "trojan" then
+          {protocol: "trojan", settings: {address: $address, port: $port, password: $password},
+           streamSettings: {network: "raw", security: "tls", tlsSettings: {serverName: $address}}}
+        else
+          {protocol: "socks", settings: {servers: [{address: $address, port: $port,
+            users: [{user: $user, pass: $password}]}]}}
+        end
+    ' > "$WORK/upstream.json"
+}
+
+deployment_certificate_matches() {
+    local chain=$1 domain=$2
+    [[ -f $chain ]] && openssl x509 -in "$chain" -noout -checkend 0 >/dev/null &&
+        openssl x509 -in "$chain" -noout -checkhost "$domain" >/dev/null
+}
+
+deployment_prepare_certificate() {
+    local mode=$1 domain=$2 email=$3 chain=$4 key=$5 digest managed_dir lineage
+    case "$mode" in
+        reuse)
+            managed_dir=$CONF_DIR/certs/$cert_name
+            [[ -f $managed_dir/privkey.pem ]] && deployment_certificate_matches "$managed_dir/fullchain.pem" "$domain" ||
+                die '已导入的证书不匹配该域名、已过期或缺少私钥'
+            return 0
+            ;;
+        issue)
+            digest=$(sha256sum <<< "${domain,,}") || die '无法生成证书名称'
+            lineage=deploy-${digest:0:24}
+            "$BASH" "$SCRIPT_PATH" cert issue "$domain" --email "$email" --name "$lineage" || return 1
+            chain="/etc/letsencrypt/live/$lineage/fullchain.pem"
+            key="/etc/letsencrypt/live/$lineage/privkey.pem"
+            ;;
+    esac
+
+    deployment_certificate_matches "$chain" "$domain" || die '证书不匹配该域名或已过期'
+    digest=$(sha256sum < "$chain") || die '无法读取证书链'
+    cert_name=deploy-${digest:0:24}
+    managed_dir=$CONF_DIR/certs/$cert_name
+    if [[ -d $managed_dir ]]; then
+        [[ -f $managed_dir/privkey.pem ]] && cmp -s -- "$chain" "$managed_dir/fullchain.pem" &&
+            cmp -s -- "$key" "$managed_dir/privkey.pem" || die '已导入的同名证书与当前文件不一致'
+    else
+        "$BASH" "$SCRIPT_PATH" cert import "$cert_name" "--chain=$chain" "--key=$key" || return 1
+    fi
+}
+
+menu_deploy_role() (
+    local role=$1 protocol=$2 title default_name selection name port listen source= domain= version=
+    local cert_mode=none cert_name= email= cert_chain= cert_key= answer packages install_needed=no link
+    local upstream_protocol= upstream_host= upstream_port= upstream_user= upstream_password=
+    local -a args package_list=()
+    case "$role" in
+        standalone) title='独立节点'; default_name=node1 ;;
+        relay) title='线路机'; default_name=entry ;;
+        exit) title='落地机'; default_name=exit-node ;;
+    esac
+    printf '\n%s\n' "${title}一键部署"
+    deployment_preflight || return 1
+    if [[ ! -e $STATE ]]; then
+        install_needed=yes
+        read -r -p 'Xray 内核固定版本 [v26.11.9]：' version || return 1
+        version=${version:-v26.11.9}
+        [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || die '请输入固定版本标签'
+    fi
+    read -r -p "节点名 [$default_name]：" name || return 1
+    name=${name:-$default_name}
+    require_tag "$name"
+
+    if [[ $role == relay ]]; then
+        printf '%s\n' '先在落地机完成部署，再粘贴它输出的连接链接。'
+        IFS= read -rs -p '落地机连接链接（输入不回显）：' link || return 1
+        printf '\n'
+        deployment_parse_link "$link" || die '请输入落地机向导生成的 Trojan TLS 或私网 SOCKS5 链接'
+        unset link
+    fi
+    if [[ $role == exit ]]; then
+        if [[ $protocol == socks ]]; then
+            read -r -p '本机隧道监听地址：' listen || return 1
+        fi
+        read -r -p '允许连接的线路机来源 IP 或 CIDR：' source || return 1
+        if [[ $protocol == trojan ]]; then
+            case "$source" in
+                *:*) listen=:: ;;
+                *) listen=0.0.0.0 ;;
+            esac
+        fi
+        exit_allowed_source "$listen" "$source" "$protocol" >/dev/null || return 1
+    elif [[ $protocol == vless ]]; then
+        read -r -p '客户端入站监听地址 [0.0.0.0]：' listen || return 1
+        listen=${listen:-0.0.0.0}
+        require_ip "$listen"
+    else
+        listen=127.0.0.1
+    fi
+    if [[ $protocol == socks ]]; then
+        read -r -p '监听端口 [1080]：' port || return 1
+        port=${port:-1080}
+    else
+        read -r -p 'TLS 监听端口 [443]：' port || return 1
+        port=${port:-443}
+        read -r -p 'TLS 域名：' domain || return 1
+        deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
+        read -r -p '证书 [1 自动签发 / 2 导入文件 / 3 使用已导入证书，默认 1]：' selection || return 1
+        case "${selection:-1}" in
+            1)
+                cert_mode=issue
+                printf '%s\n' '自动签发使用 Let’s Encrypt。域名须解析到本机，TCP 80 须可达且可供 Certbot 使用。'
+                read -r -p 'Let’s Encrypt 联系邮箱：' email || return 1
+                [[ $email =~ ^[A-Za-z0-9][^[:space:]@]*@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die '请输入有效邮箱'
+                ;;
+            2)
+                cert_mode=import
+                IFS= read -r -p '完整证书链文件路径：' cert_chain || return 1
+                IFS= read -r -p '私钥文件路径：' cert_key || return 1
+                [[ -f $cert_chain && -r $cert_chain && -f $cert_key && -r $cert_key ]] || die '请输入可读取的证书链和私钥文件'
+                ;;
+            3)
+                cert_mode=reuse
+                read -r -p '已导入证书的名称：' cert_name || return 1
+                require_tag "$cert_name"
+                [[ -f $CONF_DIR/certs/$cert_name/fullchain.pem && -f $CONF_DIR/certs/$cert_name/privkey.pem ]] ||
+                    die '找不到该名称的已导入证书'
+                ;;
+            *) die '请选择 1、2 或 3' ;;
+        esac
+    fi
+    require_port "$port"
+
+    packages=$(deployment_packages "$cert_mode" "$install_needed") || return 1
+    if [[ -n $packages ]]; then
+        mapfile -t package_list <<< "$packages"
+        printf '将安装缺少的 Debian 软件包：%s\n' "${package_list[*]}"
+    fi
+    if [[ $install_needed == yes ]]; then
+        printf '将部署 Xray 内核 %s 并启用服务。\n' "$version"
+    fi
+    if [[ $cert_mode == issue ]]; then
+        printf '%s\n' '继续即同意 Let’s Encrypt 服务条款并申请证书。'
+    fi
+    printf '将创建节点 %s，监听 %s 的 TCP %s 端口。\n' "$name" "$listen" "$port"
+    read -r -p '开始部署？[yes/N]：' answer || return 1
+    [[ $answer == yes ]] || return 0
+
+    if (( ${#package_list[@]} )); then
+        need apt-get
+        apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -- "${package_list[@]}" ||
+            die '依赖安装失败，修复 APT 后可重新运行向导'
+    fi
+    deployment_preflight || return 1
+    if [[ ! -e $STATE ]]; then
+        "$BASH" "$SCRIPT_PATH" install --version "$version" || return 1
+    fi
+    if [[ $cert_mode != none ]]; then
+        deployment_prepare_certificate "$cert_mode" "$domain" "$email" "$cert_chain" "$cert_key" || return 1
+    fi
+    args=(init "$role" "$name" --port "$port" --listen "$listen")
+    if [[ $role == exit ]]; then
+        args+=(--source "$source")
+    else
+        args+=(--protocol "$protocol")
+        if [[ $protocol == vless ]]; then args+=(--vision); else args+=(--host "$listen"); fi
+    fi
+    if [[ $cert_mode != none ]]; then args+=(--cert "$cert_name" --domain "$domain"); fi
+    if [[ $role == relay ]]; then
+        new_workdir
+        printf '%s' "$upstream_password" > "$WORK/upstream-password" || return 1
+        unset upstream_password
+        deployment_write_upstream "$upstream_protocol" "$upstream_host" "$upstream_port" "$upstream_user" || return 1
+        rm -f -- "$WORK/upstream-password" || return 1
+        args+=(--upstream "$WORK/upstream.json")
+    fi
+    if ! service_active; then "$BASH" "$SCRIPT_PATH" start || return 1; fi
+    "$BASH" "$SCRIPT_PATH" "${args[@]}" || return 1
+    printf '%s\n' '部署完成。连接链接含认证凭据，请妥善保管。'
+    "$BASH" "$SCRIPT_PATH" url "$name" default || printf '%s\n' '可在节点菜单中重新导出连接链接。' >&2
+)
+
+menu_deploy_wizard() {
+    menu_deploy_role "$@" || true
+}
+
+menu_deploy_protocol() {
+    local role=$1 title
+    case "$role" in
+        standalone) title='独立节点 · 选择入站' ;;
+        relay) title='线路机 · 选择入站' ;;
+        exit)
+            menu_page '落地机 · 选择链路' '返回' \
+                'Trojan + TLS|menu_deploy_wizard exit trojan' \
+                'SOCKS5（已有加密隧道）|menu_deploy_wizard exit socks'
+            return
+            ;;
+    esac
+    menu_page "$title" '返回' \
+        "VLESS + TLS + Vision|menu_deploy_wizard $role vless" \
+        "本机 SOCKS5|menu_deploy_wizard $role socks"
+}
+
+menu_deploy() {
+    menu_page '一键部署' '返回' \
+        '独立节点|menu_deploy_protocol standalone' \
+        '线路机|menu_deploy_protocol relay' \
+        '落地机|menu_deploy_protocol exit'
 }
 
 interactive_menu() {
@@ -1924,7 +2245,7 @@ interactive_menu() {
         '内核安装、更新与备份|menu_maintenance' \
         '工具|menu_tools' \
         '引导创建节点|menu_add' \
-        '部署初始化|menu_initialize' || true
+        '一键部署|menu_deploy' || true
 }
 
 main() {
