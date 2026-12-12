@@ -1008,10 +1008,10 @@ def member_portion($protocol; $member; $credential; $vision):
   if $protocol == "vless" or $protocol == "vmess" then
     {email: $member, id: $credential}
     | if $vision then .flow = "xtls-rprx-vision" else . end
-  elif $protocol == "trojan" then {email: $member, password: $credential}
+  elif $protocol == "trojan" or $protocol == "shadowsocks" then {email: $member, password: $credential}
   elif $protocol == "socks" or $protocol == "http" then {user: $member, pass: $credential}
   else error("此协议仅支持 JSON 编辑") end;
-def advertised_uri($tag; $member):
+def advertised_uri($tag; $member; $reality_public):
   . as $state | node($tag) as $node
   | ($node | user_field) as $field
   | ($node.settings[$field] | user_index($member) // error("用户不存在")) as $index
@@ -1028,18 +1028,37 @@ def advertised_uri($tag; $member):
   | $node.protocol as $protocol
   | if $protocol == "vless" or $protocol == "trojan" then
       $node.streamSettings as $stream
-      | if $stream.security != "tls" then error("此安全层请手动导出客户端配置") else . end
       | ($stream.network // "raw") as $network
-      | {security: "tls", type: (if $network == "raw" then "tcp" else $network end), sni: $host}
+      | if $stream.security == "tls" then
+          {security: "tls", type: (if $network == "raw" then "tcp" else $network end), sni: $host}
+        elif $stream.security == "reality" and $protocol == "vless" and ($network | IN("raw", "tcp")) and
+             ($stream.realitySettings.mldsa65Seed // "") == "" and $reality_public != "" then
+          {security: "reality", type: "tcp", fp: "chrome", pbk: $reality_public,
+           sni: ($stream.realitySettings.serverNames[0] // error("REALITY 缺少 SNI")),
+           sid: ($stream.realitySettings.shortIds[0] // error("REALITY 缺少 Short ID"))}
+        else error("此安全层请手动导出客户端配置") end
       | if $protocol == "vless" then .encryption = "none" else . end
       | if $user.flow then .flow = $user.flow else . end
       | if $network == "ws" then .path = ($stream.wsSettings.path // "/")
         elif $network == "xhttp" then
           .path = ($stream.xhttpSettings.path // "/") | .mode = ($stream.xhttpSettings.mode // "auto")
+        elif $network == "grpc" then
+          .serviceName = ($stream.grpcSettings.serviceName | if type == "string" and length > 0 then .
+                          else error("gRPC 缺少服务名，请使用客户端 JSON") end)
+          | .mode = (if $stream.grpcSettings.multiMode then "multi" else "gun" end)
+          | .alpn = "h2"
         else . end
       | (to_entries | map((.key | @uri) + "=" + (.value | tostring | @uri)) | join("&")) as $query
       | $protocol + "://" + (($user.id // $user.password // "") | @uri) + "@" +
         $endpoint + ":" + $port + "?" + $query + "#" + (($tag + "-" + $member) | @uri)
+    elif $protocol == "shadowsocks" then
+      $node.settings.method as $method
+      | if (($method == "2022-blake3-aes-128-gcm" or $method == "2022-blake3-aes-256-gcm") and
+            ($node.streamSettings.network // "raw" | IN("raw", "tcp")) and
+            ($node.streamSettings.security // "none") == "none" and $user.address == null)
+        then "ss://" + ($method | @uri) + ":" + (($node.settings.password + ":" + $user.password) | @uri) +
+          "@" + $endpoint + ":" + $port + "#" + (($tag + "-" + $member) | @uri)
+        else error("此 Shadowsocks 配置请手动导出客户端配置") end
     elif $protocol == "socks" or $protocol == "http" then
       (if $protocol == "socks" then "socks5" else "http" end) + "://" +
       ($user.user | @uri) + ":" + ($user.pass | @uri) + "@" + $endpoint + ":" + $port
@@ -1100,10 +1119,19 @@ parse_options() {
 }
 
 node_generate_credential() {
-    local protocol=$1 destination=$2
+    local protocol=$1 destination=$2 method=${3:-} bytes
     case $protocol in
         vless|vmess) uuid > "$destination" ;;
         socks|http|trojan) random_password > "$destination" ;;
+        shadowsocks)
+            case "$method" in
+                2022-blake3-aes-128-gcm) bytes=16 ;;
+                2022-blake3-aes-256-gcm) bytes=32 ;;
+                *) die '此 Shadowsocks 加密方式仅支持 JSON 编辑' ;;
+            esac
+            need openssl
+            openssl rand -base64 "$bytes" > "$destination"
+            ;;
         *) die '此协议仅支持 JSON 编辑' ;;
     esac
 }
@@ -1155,19 +1183,41 @@ exit_allowed_source() {
     printf '%s\n' "$cidr"
 }
 
+reality_server_settings() {
+    local target=$1 name port private_key short_id
+    name=${target%%:*}
+    deployment_domain_valid "$name" || die 'REALITY 目标须为 TLS 域名，可加 :PORT'
+    port=443
+    if [[ $target == *:* ]]; then port=${target#*:}; fi
+    require_port "$port"
+    need openssl
+    private_key=$(openssl genpkey -algorithm X25519 -outform DER | tail -c 32 | base64 | tr '/+' '_-' | tr -d '=\n') ||
+        die '无法生成 REALITY 密钥'
+    [[ $private_key =~ ^[A-Za-z0-9_-]{43}$ ]] || die '无效的 X25519 私钥输出'
+    short_id=$(openssl rand -hex 8) || die '无法生成 REALITY Short ID'
+    printf '%s' "$private_key" > "$WORK/reality-private" || return 1
+    jq -n --arg target "$name:$((10#$port))" --arg name "$name" --arg short_id "$short_id" \
+        --rawfile private_key "$WORK/reality-private" \
+        '{target: $target, serverNames: [$name], privateKey: $private_key, shortIds: [$short_id]}'
+}
+
 node_configure() {
     local mode=$1
     shift
     local -a operands=()
     local -A options=()
-    local -a upstream_arg=(--argjson upstream '[]')
-    local node_tag protocol port listen user transport vision cert domain path host input disabled source=
-    local value_options='--protocol --port --listen --user --transport --cert --domain --path --json --host'
+    local -a upstream_arg=(--argjson upstream '[]') reality_arg=(--argjson reality null)
+    local -a ss_key_arg=(--arg ss_server_key '')
+    local ss_method=2022-blake3-aes-128-gcm
+    local node_tag protocol port listen user transport vision cert domain path service_name host input disabled source=
+    local value_options='--protocol --port --listen --user --transport --cert --domain --path --service-name --json --host'
     local switches='--vision --allow-cleartext --disabled'
+    local security
     case "$mode" in
         relay) value_options+=' --upstream' ;;
         exit) value_options='--listen --port --user --source --cert --domain'; switches= ;;
     esac
+    if [[ $mode != exit ]]; then value_options+=' --security --target'; fi
     parse_options "$value_options" "$switches" "$@"
     if [[ ${#operands[@]} != 1 ]]; then
         if [[ $mode == add ]]; then die '用法：add TAG [选项]'; fi
@@ -1184,9 +1234,13 @@ node_configure() {
     cert=${options[--cert]-}
     domain=${options[--domain]-}
     path=${options[--path]-/}
+    service_name=${options[--service-name]-$node_tag}
     host=${options[--host]:-$domain}
     input=${options[--json]-}
     disabled=${options[--disabled]-false}
+    security=${options[--security]-tls}
+    case "$security" in tls|reality) ;; *) die '安全层须为 tls 或 reality' ;; esac
+    if [[ ${options[--target]+set} && $security != reality ]]; then die '--target 仅用于 REALITY'; fi
     case "$mode" in
         relay)
             [[ -n ${options[--upstream]-} ]] || usage_error '线路机初始化需要 --upstream FILE'
@@ -1210,16 +1264,47 @@ node_configure() {
             source=$(exit_allowed_source "$listen" "${options[--source]}" "$protocol") || return
             ;;
     esac
-    case $protocol in vless|trojan|vmess|socks|http) ;; *) die '协议需要通过 JSON 导入' ;; esac
-    case $transport in raw|xhttp|ws) ;; *) die '不支持此传输方式' ;; esac
+    case $protocol in vless|trojan|vmess|socks|http|shadowsocks) ;; *) die '协议需要通过 JSON 导入' ;; esac
+    case $transport in raw|xhttp|ws|grpc) ;; *) die '不支持此传输方式' ;; esac
     require_port "$port"
 
     if [[ -n $input ]]; then
+        [[ ! ${options[--security]+set} && ! ${options[--target]+set} ]] ||
+            die '原生 JSON 已包含安全层设置'
+        [[ ! ${options[--service-name]+set} ]] || die '--service-name 仅用于 gRPC 模板'
         load_private_json "$input" > "$WORK/node.json"
     else
         require_tag "$user"
         require_ip "$listen"
+        if [[ $security == reality ]]; then
+            [[ $protocol == vless && $transport == raw ]] || die 'REALITY 模板使用 VLESS RAW + Vision'
+            [[ -n ${options[--target]-} && -n $host && -z $cert && -z $domain ]] ||
+                die 'REALITY 需要 --target 和 --host，证书和 TLS 域名选项留给 TLS 模板'
+            [[ ! ${options[--path]+set} ]] || die 'REALITY RAW 模板不使用 --path'
+            if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
+            reality_server_settings "${options[--target]}" > "$WORK/reality.json" || return 1
+            reality_arg=(--slurpfile reality "$WORK/reality.json")
+            vision=true
+        fi
+        if [[ $transport == grpc ]]; then
+            case $protocol in
+                vless|trojan|vmess) ;;
+                *) die 'gRPC 模板仅支持 VLESS、Trojan 或 VMess' ;;
+            esac
+            [[ ! ${options[--path]+set} ]] || die '为 gRPC 指定服务名请使用 --service-name'
+            require_tag "$service_name"
+        elif [[ ${options[--service-name]+set} ]]; then
+            die '--service-name 仅用于 gRPC 模板'
+        fi
         case $protocol in
+            shadowsocks)
+                [[ $transport == raw && $vision == false && -z $cert && -z $domain &&
+                   ! ${options[--path]+set} && ! ${options[--security]+set} ]] ||
+                    die 'Shadowsocks 2022 模板仅支持原生 TCP'
+                if [[ -z $host ]] && ip_is_loopback "$listen"; then host=$listen; fi
+                node_generate_credential "$protocol" "$WORK/ss-server-key" "$ss_method"
+                ss_key_arg=(--rawfile ss_server_key "$WORK/ss-server-key")
+                ;;
             socks|http)
                 if [[ $mode != exit && ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
                     die '明文代理仅默认允许回环；私网或加密隧道地址需 --allow-cleartext'
@@ -1232,32 +1317,45 @@ node_configure() {
                 if [[ $vision == true && ($protocol != vless || $transport != raw) ]]; then
                     die 'Vision 模板仅允许 VLESS RAW'
                 fi
-                [[ -n $cert && -n $domain ]] || die 'TLS 节点需要 --cert 证书名及 --domain'
-                require_tag "$cert"
+                if [[ $security == tls ]]; then
+                    [[ -n $cert && -n $domain ]] || die 'TLS 节点需要 --cert 证书名及 --domain'
+                    require_tag "$cert"
+                fi
                 ;;
         esac
-        node_generate_credential "$protocol" "$WORK/credential"
+        node_generate_credential "$protocol" "$WORK/credential" "$ss_method"
         node_jq '
             member_portion($protocol; $member; ($credential | rtrimstr("\n")); $vision) as $user
             | {listen: $listen, port: ($port | tonumber), protocol: $protocol}
             | if $protocol == "socks" then
                 .settings = {accounts: [$user], auth: "password", udp: false}
               elif $protocol == "http" then .settings = {accounts: [$user]}
+              elif $protocol == "shadowsocks" then
+                .settings = {method: $ss_method, password: ($ss_server_key | rtrimstr("\n")),
+                             network: "tcp", clients: [$user]}
               else
                 .settings = {clients: [$user]}
                 | if $protocol == "vless" then .settings.decryption = "none" else . end
-                | .streamSettings = {network: $transport, security: "tls", tlsSettings: {
-                    certificates: [{certificateFile: ($cert + "/fullchain.pem"),
-                                    keyFile: ($cert + "/privkey.pem")}]
-                  }}
+                | .streamSettings = if $reality != null then
+                    {network: "raw", security: "reality", realitySettings: $reality[0]}
+                  else
+                    {network: $transport, security: "tls", tlsSettings: {
+                      certificates: [{certificateFile: ($cert + "/fullchain.pem"),
+                                      keyFile: ($cert + "/privkey.pem")}]
+                    }}
+                  end
                 | if $transport == "xhttp" then .streamSettings.xhttpSettings = {path: $path, mode: "auto"}
                   elif $transport == "ws" then .streamSettings.wsSettings = {path: $path}
+                  elif $transport == "grpc" then
+                    .streamSettings.grpcSettings = {serviceName: $service_name}
+                    | .streamSettings.tlsSettings.alpn = ["h2"]
                   else . end
               end
         ' -n --arg listen "$listen" --arg port "$port" --arg protocol "$protocol" \
             --arg member "$user" --rawfile credential "$WORK/credential" --argjson vision "$vision" \
             --arg transport "$transport" --arg cert "$CONF_DIR/certs/$cert" --arg path "$path" \
-            > "$WORK/node.json"
+            --arg service_name "$service_name" --arg ss_method "$ss_method" "${ss_key_arg[@]}" \
+            "${reality_arg[@]}" > "$WORK/node.json" || return 1
     fi
 
     change_state node_mutate '
@@ -1327,22 +1425,40 @@ node_info() {
         --arg tag "${operands[0]}" --argjson show "${options[--show-secret]-false}" "$STATE"
 }
 
+reality_client_key() {
+    local tag=$1
+    need openssl
+    # Wrap the raw X25519 key in the RFC 8410 PKCS#8 header. Keep the private key on stdin.
+    {
+        printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'
+        node_jq 'node($tag).streamSettings.realitySettings.privateKey
+          | select(type == "string" and test("^[A-Za-z0-9_-]{43}\\z")) | . + "="' \
+            -rj --arg tag "$tag" "$STATE" | tr '_-' '/+' | base64 -d
+    } | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 | tr '/+' '_-' | tr -d '=\n'
+}
+
 node_url() {
     local operation=$1
     shift
     [[ $# == 2 ]] || die "用法：$operation TAG USER"
     require_tag "$1"
+    local -a reality_arg=(--arg reality_public '')
+    if node_jq 'any(.config.inbounds[]; .tag == $tag and .protocol == "vless" and .streamSettings.security == "reality")' \
+           --arg tag "$1" "$STATE" >/dev/null; then
+        reality_client_key "$1" > "$WORK/reality-public" || die '无法导出 REALITY 客户端密钥'
+        reality_arg=(--rawfile reality_public "$WORK/reality-public")
+    fi
     if [[ $operation == qr ]]; then
         need qrencode
-        node_jq 'advertised_uri($tag; $member)' -rj --arg tag "$1" --arg member "$2" "$STATE" |
+        node_jq 'advertised_uri($tag; $member; $reality_public)' -rj --arg tag "$1" --arg member "$2" "${reality_arg[@]}" "$STATE" |
             qrencode -t ANSIUTF8
     else
-        node_jq 'advertised_uri($tag; $member)' -r --arg tag "$1" --arg member "$2" "$STATE"
+        node_jq 'advertised_uri($tag; $member; $reality_public)' -r --arg tag "$1" --arg member "$2" "${reality_arg[@]}" "$STATE"
     fi
 }
 
 node_user() {
-    local operation=${1-} node_tag protocol member
+    local operation=${1-} node_tag protocol member method=
     (($# >= 2)) || die '用法：user add|list|delete|enable|disable TAG [USER]'
     shift
     node_tag=$1
@@ -1363,7 +1479,15 @@ node_user() {
         add)
             require_tag "$member"
             protocol=$(node_jq 'node($tag) | .protocol' -r --arg tag "$node_tag" "$STATE")
-            node_generate_credential "$protocol" "$WORK/credential"
+            if [[ $protocol == shadowsocks ]]; then
+                method=$(node_jq '
+                    node($tag) | . as $node | user_field as $field
+                    | if any(.settings[$field][]; .address != null) then
+                        error("Shadowsocks 中继配置仅支持 JSON 编辑")
+                      else .settings.method // "" end
+                ' -r --arg tag "$node_tag" "$STATE")
+            fi
+            node_generate_credential "$protocol" "$WORK/credential" "$method"
             ;;
         delete|enable|disable) : > "$WORK/credential" ;;
         *) die '无效用户操作' ;;
@@ -1589,11 +1713,16 @@ HELP
             ;;
         add)
             cat <<'HELP'
-用法：bash xrayctl.sh add TAG [--json FILE] [--host HOST] [--disabled]
-用法：bash xrayctl.sh add TAG --protocol {vless|trojan|vmess|socks|http} [--port PORT] [--listen IP]
-                           [--user NAME] [--transport {raw|ws|xhttp}] [--path PATH]
-                           [--cert NAME --domain DOMAIN] [--vision] [--allow-cleartext]
-监听地址默认为 127.0.0.1。XHTTP 可用于 VLESS，Vision 需要 VLESS RAW。
+用法：bash xrayctl.sh add TAG --json FILE [--host HOST] [--disabled]
+用法：bash xrayctl.sh add TAG --protocol PROTOCOL [--port PORT] [--listen IP] [--user NAME] [--disabled]
+
+VLESS、Trojan、VMess TLS 需要 --cert NAME --domain DOMAIN。
+传输层用 --transport {raw|ws|grpc}，VLESS 另支持 xhttp。
+WS 和 XHTTP 可用 --path PATH，gRPC 可用 --service-name NAME（默认节点名）。
+--vision 适用于 VLESS RAW。REALITY 使用 --security reality --target TLS_DOMAIN[:PORT] --host HOST，自动启用 Vision。
+Shadowsocks 2022 使用 --protocol shadowsocks，自动生成服务器密钥和用户密钥。
+SOCKS5、HTTP 默认监听回环，在可信网络使用其他地址时需 --allow-cleartext。
+监听地址默认 127.0.0.1，端口默认 443。可用 --host HOST 设置连接链接中的服务器地址。
 HELP
             ;;
         edit) printf '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST]\n' ;;
@@ -1767,18 +1896,25 @@ menu_arguments() {
     fi
 }
 
-menu_add() {
-    local name protocol port address cert domain host answer
+menu_add_protocol() {
+    local protocol=$1 security=${2:-tls} name port address cert domain host answer target path service_name transport
     local -a args
     read -r -p '节点名：' name || return 1
-    read -r -p '协议 [vless/trojan/vmess/socks/http]：' protocol || return 1
     read -r -p '端口 [443]：' port || return 1
     read -r -p '监听地址 [127.0.0.1]：' address || return 1
-    protocol=${protocol:-vless}
     address=${address:-127.0.0.1}
     args=(add "$name" --protocol "$protocol" --port "${port:-443}" --listen "$address")
-    case "$protocol" in
-        socks|http)
+    case "$protocol/$security" in
+        vless/reality)
+            read -r -p 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
+            read -r -p '客户端连接的服务器域名或 IP：' host || return 1
+            args+=(--security reality --target "$target" --host "$host")
+            ;;
+        shadowsocks/*)
+            read -r -p '用于生成链接的服务器域名或 IP（可留空）：' host || return 1
+            [[ -z $host ]] || args+=(--host "$host")
+            ;;
+        socks/*|http/*)
             if ! ip_is_loopback "$address"; then
                 read -r -p '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
                 [[ $answer != yes ]] || args+=(--allow-cleartext)
@@ -1787,6 +1923,33 @@ menu_add() {
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         *)
+            printf '%s\n' '1. RAW' '2. WebSocket' '3. gRPC'
+            if [[ $protocol == vless ]]; then printf '%s\n' '4. XHTTP'; fi
+            read -r -p '传输方式 [1]，0 返回：' transport || return 1
+            case "${transport:-1}" in
+                1)
+                    if [[ $protocol == vless ]]; then
+                        read -r -p '启用 Vision？[yes/N]：' answer || return 1
+                        [[ $answer != yes ]] || args+=(--vision)
+                    fi
+                    ;;
+                2|4)
+                    if [[ $transport == 4 && $protocol != vless ]]; then
+                        printf '%s\n' '请选择列出的传输方式。' >&2
+                        return 0
+                    fi
+                    read -r -p '传输路径 [/]：' path || return 1
+                    if [[ $transport == 2 ]]; then transport=ws; else transport=xhttp; fi
+                    args+=(--transport "$transport" --path "${path:-/}")
+                    ;;
+                3)
+                    read -r -p 'gRPC 服务名 [节点名]：' service_name || return 1
+                    args+=(--transport grpc)
+                    [[ -z $service_name ]] || args+=(--service-name "$service_name")
+                    ;;
+                0) return 0 ;;
+                *) printf '%s\n' '请选择列出的传输方式。' >&2; return 0 ;;
+            esac
             read -r -p '已导入的证书名：' cert || return 1
             read -r -p '域名：' domain || return 1
             args+=(--cert "$cert" --domain "$domain")
@@ -1796,6 +1959,17 @@ menu_add() {
     if [[ $answer == yes ]]; then
         "$BASH" "$SCRIPT_PATH" "${args[@]}" || true
     fi
+}
+
+menu_add() {
+    menu_page '创建节点 · 选择协议' '返回' \
+        'VLESS + TLS|menu_add_protocol vless' \
+        'VLESS REALITY + Vision|menu_add_protocol vless reality' \
+        'Shadowsocks 2022|menu_add_protocol shadowsocks' \
+        'Trojan + TLS|menu_add_protocol trojan' \
+        'VMess + TLS|menu_add_protocol vmess' \
+        'SOCKS5|menu_add_protocol socks' \
+        'HTTP|menu_add_protocol http'
 }
 
 menu_run_input() {
