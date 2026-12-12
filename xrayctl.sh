@@ -563,7 +563,8 @@ ensure_no_drift() {
 
 engine_restore_service() {
     if [[ $1 == true ]]; then
-        service restart && service_healthy
+        # Cancel auto-restart and clear the failed candidate's start-limit counter.
+        service stop && service reset-failed && service start && service_healthy
     else
         service stop
     fi

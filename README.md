@@ -120,6 +120,6 @@ sudo bash xrayctl.sh init relay entry --upstream /root/exit.json --protocol vles
 
 ## 验证与参考
 
-18 项配置引擎回归测试通过。使用官方 Xray-core `v26.11.9` 在回环地址验证了 VLESS REALITY + Vision、Shadowsocks 2022、VLESS/Trojan/VMess gRPC + TLS 的客户端请求。数字菜单与链接导出也已验证。自动签发证书和公网双 VPS 全流程仍待实机验证。
+在 Debian 13 Docker 容器中通过了 18 项配置引擎回归、一键部署、真实 systemd 启停、端口冲突回滚、同版本离线更新和卸载测试。使用官方 Xray-core `v26.11.9` 验证了 VLESS XHTTP + TLS、VLESS REALITY + Vision、Shadowsocks 2022，以及 VLESS、Trojan、VMess 的 gRPC + TLS 回环请求。双容器转发和 nftables 也通过了隔离测试。Certbot 公网签发及公网双 VPS 仍待实机验证。
 
 管理方式与文档结构参考 233boy/Xray。脚本、配置逻辑和部署流程均独立实现，配置格式遵循 Xray 官方文档。[233boy/Xray](https://github.com/233boy/Xray) · [Xray 配置文档](https://xtls.github.io/en/config/)
