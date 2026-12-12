@@ -1556,12 +1556,14 @@ node_user() {
 
 node_outbound() {
     local operation=${1-}
-    (($#)) || die '用法：outbound add|list|edit|delete|default'
+    (($#)) || die '用法：outbound add|list|edit|delete|default|remove-upstream'
     shift
     case $operation in
         list)
-            [[ $# == 0 ]] || die '用法：outbound list'
-            node_jq '.config.outbounds | redact' "$STATE"
+            [[ $# -le 1 ]] || die '用法：outbound list [TAG]'
+            if (( $# )); then require_tag "$1"; fi
+            node_jq '.config.outbounds | map(select($tag == "" or .tag == $tag)) | redact' \
+                --arg tag "${1-}" "$STATE"
             ;;
         add|edit)
             local -a operands=()
@@ -1593,6 +1595,26 @@ node_outbound() {
                 .config.outbounds |= (tag_index($tag) as $index | .[$index] as $item
                     | del(.[$index]) | if $operation == "default" then [$item] + . else . end)
             ' --arg tag "$1" --arg operation "$operation"
+            ;;
+        remove-upstream)
+            [[ $# == 0 ]] || die '用法：outbound remove-upstream'
+            change_state node_mutate '
+                (.config.outbounds | tag_index("upstream")) as $index
+                | if $index == 0 then error("请先将默认出站切换为其他出站") else . end
+                | del(.config.outbounds[$index])
+                | if any(.config.outbounds[];
+                    .proxySettings.tag == "upstream" or .streamSettings.sockopt.dialerProxy == "upstream")
+                  then error("请先移除代理链对 upstream 的引用") else . end
+                | if any(.config.routing.balancers[]?;
+                    .fallbackTag == "upstream" or any(.selector[]?; . as $prefix | "upstream" | startswith($prefix)))
+                  then error("请先移除负载均衡对 upstream 的引用") else . end
+                | if (.config.routing.script // "") != ""
+                  then error("当前由自定义路由脚本选择出站，请先在脚本中调整上游路由") else . end
+                | if any(.config.routing.rules[]?; .outboundTag == "upstream") and
+                    (any(.config.outbounds[]; .tag == "block" and .protocol == "blackhole") | not)
+                  then error("请先配置 blackhole 类型的 block 出站") else . end
+                | (.config.routing.rules[]? | select(.outboundTag == "upstream") | .outboundTag) = "block"
+            '
             ;;
         *) die '无效出站操作' ;;
     esac
@@ -1774,7 +1796,8 @@ HELP
             ;;
         outbound)
             printf '%s\n' '用法：bash xrayctl.sh outbound {add|edit} TAG {--json FILE|--type direct|--type block}' \
-                '用法：bash xrayctl.sh outbound {delete|default} TAG' '用法：bash xrayctl.sh outbound list'
+                '用法：bash xrayctl.sh outbound {delete|default} TAG' '用法：bash xrayctl.sh outbound list [TAG]' \
+                '用法：bash xrayctl.sh outbound remove-upstream' '删除线路机的落地出站 upstream，并阻断原本发往该出站的流量。'
             ;;
         route)
             printf '%s\n' '用法：bash xrayctl.sh route {list|add --json FILE|edit INDEX --json FILE|delete INDEX|move INDEX TO}'
@@ -2077,22 +2100,28 @@ menu_add() {
         'VLESS + XHTTP + TLS|menu_add_protocol vless tls xhttp'
 }
 
-menu_empty_nodes() {
-    local context=$1 choice
-    menu_screen '列出节点'
-    printf '\n  0 个节点\n'
+menu_empty_list() {
+    local subject=$1 context=$2 classifier=个 deployment=no choice
+    case $subject in
+        落地机) classifier=台 ;;
+        路由规则) classifier=条 ;;
+        证书|备份) classifier=份 ;;
+    esac
+    menu_screen "列出$subject"
+    printf '\n  0 %s%s\n' "$classifier" "$subject"
     if [[ $context == fresh ]]; then
         printf '  首次使用请在运行 systemd 的 Debian 13 主机上部署 Xray。\n\n'
-        menu_item 9 一键部署
-    else
+    elif [[ $subject == 节点 ]]; then
         printf '  当前配置尚未添加入站节点。\n\n'
-        menu_item 8 引导创建节点
+    fi
+    if [[ $context == fresh || $subject == 节点 ]]; then
+        deployment=yes
+        menu_item 9 一键部署
     fi
     menu_item 0 返回
     while menu_read 'xrayctl>' choice; do
-        case "$context/$choice" in
-            fresh/9|fresh/09|fresh/９) menu_deploy || return 1; return 0 ;;
-            managed/8|managed/08|managed/８) menu_add || return 1; return 0 ;;
+        case "$deployment/$choice" in
+            yes/9|yes/09|yes/９) menu_deploy || return 1; return 0 ;;
             */|*/0|*/00|*/０|*/q|*/exit|*/quit) return 0 ;;
             *) print_error '请选择本页列出的操作。' ;;
         esac
@@ -2149,23 +2178,34 @@ menu_show_result() {
 }
 
 menu_execute() {
-    local title=$1 action status=0 arg term_rows term_cols plain_output
+    local title=$1 action status=0 arg term_rows term_cols plain_output list_subject=
     shift
     action=$(command_name "$1")
-    if (( $# == 1 )); then
-        case "$action" in
-            menu) return 0 ;;
-            list)
-                title='列出节点'
-                if [[ $(management_state) == fresh ]]; then menu_empty_nodes fresh; return; fi
-                ;;
-        esac
+    case "$action/${2-}/${3-}/$#" in
+        menu///1) return 0 ;;
+        list///1) list_subject=节点 ;;
+        user/list/*/3) if (require_tag "$3") 2>/dev/null; then list_subject=用户; fi ;;
+        outbound/list/upstream/3) list_subject=落地机 ;;
+        outbound/list//2) list_subject=出站 ;;
+        route/list//2) list_subject=路由规则 ;;
+        cert/list//2) list_subject=证书 ;;
+        backups///1) list_subject=备份 ;;
+    esac
+    if [[ -n $list_subject ]]; then
+        title="列出$list_subject"
+        if [[ $(management_state) == fresh ]]; then
+            menu_empty_list "$list_subject" fresh
+            return
+        fi
     fi
     if [[ -z ${menu_output:-} ]]; then
-        if [[ $action == list ]]; then
+        if [[ -n $list_subject ]]; then
             if plain_output=$("$BASH" "$SCRIPT_PATH" "$@"); then
-                if [[ $plain_output == '[]' ]]; then menu_empty_nodes managed; return; fi
-                printf '%s\n' "$plain_output"
+                if [[ -z $plain_output || $plain_output == '[]' ]]; then
+                    menu_empty_list "$list_subject" managed
+                else
+                    printf '%s\n' "$plain_output"
+                fi
             fi
         else
             "$BASH" "$SCRIPT_PATH" "$@" || true
@@ -2193,12 +2233,15 @@ menu_execute() {
     menu_screen "$title"
     printf '正在执行…\n'
     NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null > "$menu_output" 2>&1 || status=$?
-    if [[ $action == list && $status == 0 && $(<"$menu_output") == '[]' ]]; then
-        rm -f -- "$menu_output"
-        menu_empty_nodes managed
-    else
-        menu_show_result "$title" "$status" "$action"
+    if [[ -n $list_subject && $status == 0 ]]; then
+        plain_output=$(<"$menu_output")
+        if [[ -z $plain_output || $plain_output == '[]' ]]; then
+            rm -f -- "$menu_output"
+            menu_empty_list "$list_subject" managed
+            return
+        fi
     fi
+    menu_show_result "$title" "$status" "$action"
 }
 
 menu_run_input() {
@@ -2261,7 +2304,7 @@ menu_show_page() {
 
 # Each entry specifies the label, action, optional argument prompt, and confirmation.
 menu_page() {
-    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer notice=
+    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer nodes notice=
     local parent_path=${menu_path:-}
     local menu_path=${parent_path:+$parent_path / }$title
     shift 2
@@ -2290,6 +2333,17 @@ menu_page() {
                     "${command_args[@]}" || return 1
                     continue
                 fi
+                if [[ $action == 'user list' ]]; then
+                    case $(management_state) in
+                        fresh) menu_empty_list 用户 fresh || return 1; continue ;;
+                        managed)
+                            if nodes=$("$BASH" "$SCRIPT_PATH" list 2>/dev/null) && [[ $nodes == '[]' ]]; then
+                                menu_empty_list 用户 managed || return 1
+                                continue
+                            fi
+                            ;;
+                    esac
+                fi
                 arguments=
                 if [[ -n $prompt || $confirm == yes ]]; then menu_screen "$label"; fi
                 if [[ -n $prompt ]]; then
@@ -2317,15 +2371,14 @@ menu_diagnostics() {
 menu_nodes() {
     menu_page '节点' '返回' \
         '列出节点|list' \
-        '引导创建节点|menu_add' \
+        '导入节点 JSON|add|节点名 --json FILE' \
         '查看节点|info|节点名' \
         '编辑节点|edit|节点名与选项（--host HOST 或 --json FILE）' \
         '启用节点|enable|节点名' \
         '禁用节点|disable|节点名' \
         '删除节点|delete|节点名|yes' \
         '生成连接链接|url|节点名 用户名' \
-        '生成二维码|qr|节点名 用户名' \
-        '导入节点 JSON|add|节点名 --json FILE'
+        '生成二维码|qr|节点名 用户名'
 }
 
 menu_users() {
@@ -2338,7 +2391,11 @@ menu_users() {
 }
 
 menu_outbounds() {
-    menu_page '出站' '返回' \
+    menu_page '出站与落地机' '返回' \
+        '列出落地机|outbound list upstream' \
+        '更换落地机|outbound edit upstream --json|落地出站 JSON 文件路径' \
+        '删除落地机并阻断相关流量|outbound remove-upstream||yes' \
+        '部署本机为落地机|menu_deploy_protocol exit' \
         '列出出站|outbound list' \
         '添加出站|outbound add|出站名与选项（--type direct、--type block 或 --json FILE）' \
         '编辑出站|outbound edit|出站名与选项（--type direct、--type block 或 --json FILE）' \
@@ -2386,7 +2443,6 @@ menu_firewall() {
 
 menu_network() {
     menu_page '配置与网络' '返回' \
-        '出站|menu_outbounds' \
         '路由|menu_routes' \
         'DNS|menu_dns' \
         '配置|menu_config' \
@@ -2729,7 +2785,8 @@ menu_deploy() {
     menu_page '一键部署' '返回' \
         '独立节点|menu_deploy_protocol standalone' \
         '线路机|menu_deploy_protocol relay' \
-        '落地机|menu_deploy_protocol exit'
+        '落地机|menu_deploy_protocol exit' \
+        '引导创建节点（已部署主机）|menu_add'
 }
 
 menu_restore_terminal() {
@@ -2768,12 +2825,12 @@ interactive_menu() {
     menu_page "Xrayctl $VERSION" '退出' \
         '基础与诊断|menu_diagnostics' \
         '节点|menu_nodes' \
+        '出站与落地机|menu_outbounds' \
         '用户|menu_users' \
         '配置与网络|menu_network' \
         '服务与日志|menu_service' \
         '内核安装、更新与备份|menu_maintenance' \
         '工具|menu_tools' \
-        '引导创建节点|menu_add' \
         '一键部署|menu_deploy' || true
     if [[ -n $menu_output ]]; then
         menu_restore_terminal

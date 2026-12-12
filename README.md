@@ -14,7 +14,7 @@ sudo bash xrayctl.sh
 
 菜单路径按顺序输入数字，每次输入后按 Enter。比如 `9 → 1` 表示先打开「一键部署」，再选择「独立节点」。只浏览菜单可以省略 `sudo`。
 
-一键部署适用于新主机或本工具管理的初始配置。输入 `yes` 确认预览后，向导会按需安装依赖和指定版本的 Xray，并配置节点。已有节点的主机可通过主菜单 `8` 继续添加。
+首次部署适用于新主机或本工具管理的初始配置。输入 `yes` 确认预览后，向导会按需安装依赖和指定版本的 Xray，并配置节点。已部署的主机可通过 `9 → 4` 引导创建节点。
 
 ### 单台 VPS
 
@@ -25,7 +25,7 @@ sudo bash xrayctl.sh
 
 ### 双 VPS
 
-流量路径为 `客户端 → 线路机 → 落地机 → 互联网`。两台主机各自运行同一份脚本。
+流量路径为 `客户端 → 线路机 → 落地机 → 互联网`。两台主机各自运行同一份脚本。线路机通过 `upstream` 出站连接落地机，落地机通过自己的入站接收连接。
 
 1. **先配置落地机。** 选择 `9 → 3 → 1` 部署 Trojan + TLS，填写落地机域名、证书和允许连接的线路机来源 IP。公网互连时，填落地机实际看到的线路机出口 IP。部署后保存链接。
 2. **再配置线路机。** 选择 `9 → 2`，挑选客户端要使用的入站协议，按提示粘贴落地机链接并填写线路机的节点参数。线路机需要能访问落地机端口，并信任落地机的 TLS 证书。
@@ -51,13 +51,16 @@ TLS 节点需要与域名匹配的有效证书。向导提供三种方式。
 
 | 要做的事 | 菜单路径 |
 |---|---|
-| 查看或添加节点 | `2 → 1` 查看列表。主菜单 `8` 或 `2 → 2` 打开新增向导 |
-| 查看或添加用户 | `3 → 1` 输入节点名。`3 → 2` 输入节点名和新用户名 |
+| 查看或添加节点 | `2 → 1` 查看列表，`9 → 4` 打开新增向导，`2 → 2` 导入节点 JSON |
+| 在线路机管理落地机 | `3 → 1` 查看落地出站，`3 → 2` 用出站 JSON 更换，`3 → 3` 删除落地出站并阻断相关流量 |
+| 管理全部出站 | 主菜单 `3`「出站与落地机」。`3 → 5` 列出出站，`3 → 6` 添加，`3 → 7` 编辑，`3 → 8` 删除，`3 → 9` 设置默认出站 |
+| 管理路由 | `5 → 1` 打开路由菜单 |
+| 查看或添加用户 | `4 → 1` 输入节点名。`4 → 2` 输入节点名和新用户名 |
 | 导出客户端连接信息 | `2 → 8` 生成链接，`2 → 9` 生成二维码。输入节点名和用户名，例如 `node1 default` |
-| 检查服务 | `5 → 1` 查看状态，`5 → 5` 查看最近 50 行日志 |
-| 备份或恢复配置 | `6 → 4` 创建备份，`6 → 5` 查备份编号，`6 → 6` 按编号恢复 |
+| 检查服务 | `6 → 1` 查看状态，`6 → 5` 查看最近 50 行日志 |
+| 备份或恢复配置 | `7 → 4` 创建备份，`7 → 5` 查备份编号，`7 → 6` 按编号恢复 |
 
-首次部署前，节点列表显示「0 个节点」，可以在列表页按 `9` 开始部署。二维码依赖本机的 `qrencode`。VMess 可用 `sudo bash xrayctl.sh info node1 --show-secret` 查看参数并手动填入客户端。连接链接、二维码和带密钥的输出都应妥善保管。
+首次部署前，各列表显示零项，可以在列表页按 `9` 开始部署。落地机本身也可以从 `3 → 4` 进入部署向导。二维码依赖本机的 `qrencode`。VMess 可用 `sudo bash xrayctl.sh info node1 --show-secret` 查看参数并手动填入客户端。连接链接、二维码和带密钥的输出都应妥善保管。
 
 在菜单按 `0` 返回上一级，在主菜单按 `0` 退出，输入 `?` 刷新当前菜单。结果页用 `n` 和 `p` 翻页，按 Enter 或输入 `0` 返回。实时日志用 Ctrl+C 返回。可用 `NO_COLOR=1 bash xrayctl.sh` 关闭颜色，或用 `TERM=dumb bash xrayctl.sh` 切换成逐行显示。
 
@@ -145,7 +148,7 @@ sudo bash xrayctl.sh url entry default
 |---|---|
 | 节点 | `list`、`info node1`、`edit node1 --host proxy.example.com`、`disable node1`、`enable node1`、`delete node1` |
 | 用户与连接 | `user add node1 alice`、`user list node1`、`url node1 alice`、`qr node1 alice` |
-| 出站、路由、DNS | `outbound add exit --json FILE`、`route add --json FILE`、`dns edit --json FILE` |
+| 出站、路由、DNS | `outbound list upstream`、`outbound add exit --json FILE`、`outbound remove-upstream`、`route add --json FILE`、`dns edit --json FILE` |
 | 证书 | `cert list`、`cert issue proxy.example.com --email admin@example.com`、`cert renew` |
 | 服务与诊断 | `status`、`start`、`stop`、`restart`、`log --lines 100`、`test`、`doctor` |
 | 备份与恢复 | `backup`、`backups`、`restore BACKUP_ID`、`rollback`、`config recover` |
@@ -153,6 +156,8 @@ sudo bash xrayctl.sh url entry default
 | 可选防火墙 | `firewall apply 1080 --allow 10.50.0.1/32`、`firewall show`、`firewall remove --yes` |
 
 改动会先验证和备份，提交失败时尝试回滚。运行配置在 `/usr/local/etc/xray/config.json`，状态和备份在 `/var/lib/xrayctl`。卸载会保留配置和备份，备份含凭据。防火墙命令只管理本工具的 nftables 表。需要规则在重启后继续生效时，请纳入主机的 nftables 持久化配置。
+
+`outbound remove-upstream` 只操作线路机的本地配置。它在一次提交中删除 `upstream`，将指向它的路由改为 `block`，并保留客户端节点和用户。如果只是更换落地机，可用 `outbound edit upstream --json FILE` 更新出站配置，沿用已有路由。
 
 ## 支持的协议
 
