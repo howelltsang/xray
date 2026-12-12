@@ -16,7 +16,11 @@
 
 输入 `0` 返回上一级，在主菜单输入 `0` 退出。`?` 重显当前菜单。只浏览菜单可用 `bash xrayctl.sh`，管理操作需要 `sudo`。
 
+节点列表读取当前主机上由 xrayctl 部署的实例。首次使用时，在运行 systemd 的 Debian 13 主机上先用 `9` 部署，再用 `2 → 1` 查看节点。
+
 一键部署适用于裸机或由本脚本管理的初始配置。确认 `yes` 后，向导会按需安装依赖和指定版本的 Xray。TLS 可用已有证书或由 Certbot 签发。自动签发需要域名指向本机且 TCP 80 可达。[Certbot 独立模式](https://eff-certbot.readthedocs.io/en/stable/using.html#standalone)
+
+独立节点（`9 → 1`）和线路机（`9 → 2`）使用同一份入站列表。选 `8` 直接部署 VLESS + XHTTP + TLS，选 `3` 部署 VLESS REALITY，选 `4` 部署 Shadowsocks 2022。选择 VLESS、Trojan 或 VMess 的 TLS 入站后，传输方式选 `3` 即可使用 gRPC。线路机还会询问落地机链接并自动配置转发。
 
 双 VPS 可用 Trojan + TLS 直连两台服务器。落地机只转发允许来源的流量，线路机需要信任落地机证书并能访问节点端口。已有加密隧道时也可用认证 SOCKS5。生成的连接链接包含凭据。
 

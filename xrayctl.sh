@@ -423,7 +423,20 @@ lock_manager() {
 }
 
 require_managed() {
-    [[ -f $STATE && ! -L $STATE ]] || die '尚未安装或不是本工具管理的实例'
+    if [[ -f $STATE && ! -L $STATE ]]; then return 0; fi
+    if [[ -e $STATE || -L $STATE ]]; then
+        die "管理状态文件无效：$STATE"
+    fi
+    if [[ -e $BASE/uninstalled || -L $BASE/uninstalled ]]; then
+        die '检测到保留的卸载状态，请先迁移配置'
+    fi
+    if [[ -e $JOURNAL || -L $JOURNAL || -e $UPDATE_JOURNAL || -L $UPDATE_JOURNAL ]]; then
+        die "检测到中断事务，但缺少管理状态文件：$STATE"
+    fi
+    if command -v xray >/dev/null || xray_installation_exists; then
+        die "检测到现有 Xray 文件或服务，但缺少本工具的管理状态：$STATE。请先确认原有部署方式。"
+    fi
+    die '当前主机尚未部署 Xray。请在运行 systemd 的 Debian 13 主机上选择主菜单 9「一键部署」。'
 }
 
 service() {
@@ -759,12 +772,16 @@ require_install_system() {
     [[ -d /run/systemd/system ]] || die '需要运行中的 systemd'
 }
 
-require_unused_install_paths() {
+xray_installation_exists() {
     local path
     for path in "$CORE" "$CONF_DIR" "$ASSETS" "$UNIT"; do
-        [[ ! -e $path && ! -L $path ]] || die '检测到现有 Xray 文件或服务，拒绝覆盖'
+        if [[ -e $path || -L $path ]]; then return 0; fi
     done
-    if service cat >/dev/null 2>&1; then
+    service cat >/dev/null 2>&1
+}
+
+require_unused_install_paths() {
+    if xray_installation_exists; then
         die '检测到现有 Xray 文件或服务，拒绝覆盖'
     fi
 }
@@ -1183,20 +1200,24 @@ exit_allowed_source() {
     printf '%s\n' "$cidr"
 }
 
-reality_server_settings() {
-    local target=$1 name port private_key short_id
-    name=${target%%:*}
-    deployment_domain_valid "$name" || die 'REALITY 目标须为 TLS 域名，可加 :PORT'
-    port=443
+reality_target_port() {
+    local target=$1 port=443
+    deployment_domain_valid "${target%%:*}" || die 'REALITY 目标须为 TLS 域名，可加 :PORT'
     if [[ $target == *:* ]]; then port=${target#*:}; fi
     require_port "$port"
+    printf '%d\n' "$((10#$port))"
+}
+
+reality_server_settings() {
+    local target=$1 name=${1%%:*} port private_key short_id
+    port=$(reality_target_port "$target") || return 1
     need openssl
     private_key=$(openssl genpkey -algorithm X25519 -outform DER | tail -c 32 | base64 | tr '/+' '_-' | tr -d '=\n') ||
         die '无法生成 REALITY 密钥'
     [[ $private_key =~ ^[A-Za-z0-9_-]{43}$ ]] || die '无效的 X25519 私钥输出'
     short_id=$(openssl rand -hex 8) || die '无法生成 REALITY Short ID'
     printf '%s' "$private_key" > "$WORK/reality-private" || return 1
-    jq -n --arg target "$name:$((10#$port))" --arg name "$name" --arg short_id "$short_id" \
+    jq -n --arg target "$name:$port" --arg name "$name" --arg short_id "$short_id" \
         --rawfile private_key "$WORK/reality-private" \
         '{target: $target, serverNames: [$name], privateKey: $private_key, shortIds: [$short_id]}'
 }
@@ -1896,9 +1917,55 @@ menu_arguments() {
     fi
 }
 
+menu_tls_transport() {
+    local protocol=$1 default_vision=$2 preset=${4:-} transport= path service_name answer
+    local -n transport_options=$3
+    if [[ $preset == xhttp ]]; then
+        transport=4
+    else
+        printf '%s\n' '1. RAW' '2. WebSocket' '3. gRPC'
+        if [[ $protocol == vless ]]; then printf '%s\n' '4. XHTTP'; fi
+    fi
+    while :; do
+        if [[ -z $transport ]]; then
+            read -r -p '传输方式 [1]，0 返回：' transport || return 1
+        fi
+        case "${transport:-1}" in
+            1)
+                if [[ $protocol == vless ]]; then
+                    read -r -p "启用 Vision？[默认 $default_vision]：" answer || return 1
+                    [[ ${answer:-$default_vision} != yes ]] || transport_options+=(--vision)
+                fi
+                return 0
+                ;;
+            2|4)
+                if [[ $transport != 4 || $protocol == vless ]]; then
+                    read -r -p '传输路径 [/]：' path || return 1
+                    if [[ $transport == 2 ]]; then transport=ws; else transport=xhttp; fi
+                    transport_options+=(--transport "$transport" --path "${path:-/}")
+                    return 0
+                fi
+                ;;
+            3)
+                read -r -p 'gRPC 服务名 [节点名]：' service_name || return 1
+                if [[ -n $service_name ]] && ! (require_tag "$service_name"); then
+                    transport=
+                    continue
+                fi
+                transport_options+=(--transport grpc)
+                [[ -z $service_name ]] || transport_options+=(--service-name "$service_name")
+                return 0
+                ;;
+            0) return 2 ;;
+        esac
+        printf '%s\n' '请选择列出的传输方式。' >&2
+        transport=
+    done
+}
+
 menu_add_protocol() {
-    local protocol=$1 security=${2:-tls} name port address cert domain host answer target path service_name transport
-    local -a args
+    local protocol=$1 security=${2:-tls} preset=${3:-} name port address cert domain host answer target result
+    local -a args transport_args=()
     read -r -p '节点名：' name || return 1
     read -r -p '端口 [443]：' port || return 1
     read -r -p '监听地址 [127.0.0.1]：' address || return 1
@@ -1923,36 +1990,14 @@ menu_add_protocol() {
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         *)
-            printf '%s\n' '1. RAW' '2. WebSocket' '3. gRPC'
-            if [[ $protocol == vless ]]; then printf '%s\n' '4. XHTTP'; fi
-            read -r -p '传输方式 [1]，0 返回：' transport || return 1
-            case "${transport:-1}" in
-                1)
-                    if [[ $protocol == vless ]]; then
-                        read -r -p '启用 Vision？[yes/N]：' answer || return 1
-                        [[ $answer != yes ]] || args+=(--vision)
-                    fi
-                    ;;
-                2|4)
-                    if [[ $transport == 4 && $protocol != vless ]]; then
-                        printf '%s\n' '请选择列出的传输方式。' >&2
-                        return 0
-                    fi
-                    read -r -p '传输路径 [/]：' path || return 1
-                    if [[ $transport == 2 ]]; then transport=ws; else transport=xhttp; fi
-                    args+=(--transport "$transport" --path "${path:-/}")
-                    ;;
-                3)
-                    read -r -p 'gRPC 服务名 [节点名]：' service_name || return 1
-                    args+=(--transport grpc)
-                    [[ -z $service_name ]] || args+=(--service-name "$service_name")
-                    ;;
-                0) return 0 ;;
-                *) printf '%s\n' '请选择列出的传输方式。' >&2; return 0 ;;
-            esac
+            menu_tls_transport "$protocol" no transport_args "$preset" || {
+                result=$?
+                [[ $result == 2 ]]
+                return
+            }
             read -r -p '已导入的证书名：' cert || return 1
             read -r -p '域名：' domain || return 1
-            args+=(--cert "$cert" --domain "$domain")
+            args+=("${transport_args[@]}" --cert "$cert" --domain "$domain")
             ;;
     esac
     read -r -p '确认创建？[yes/N]：' answer || return 1
@@ -1969,7 +2014,8 @@ menu_add() {
         'Trojan + TLS|menu_add_protocol trojan' \
         'VMess + TLS|menu_add_protocol vmess' \
         'SOCKS5|menu_add_protocol socks' \
-        'HTTP|menu_add_protocol http'
+        'HTTP|menu_add_protocol http' \
+        'VLESS + XHTTP + TLS|menu_add_protocol vless tls xhttp'
 }
 
 menu_run_input() {
@@ -2247,10 +2293,11 @@ deployment_prepare_certificate() {
 }
 
 menu_deploy_role() (
-    local role=$1 protocol=$2 title default_name selection name port listen source= domain= version=
+    local role=$1 protocol=$2 security=${3:-tls} preset=${4:-} title default_name selection name port listen source= domain= version=
+    local target host result
     local cert_mode=none cert_name= email= cert_chain= cert_key= answer packages install_needed=no link
     local upstream_protocol= upstream_host= upstream_port= upstream_user= upstream_password=
-    local -a args package_list=()
+    local -a args package_list=() node_args=() transport_args=()
     case "$role" in
         standalone) title='独立节点'; default_name=node1 ;;
         relay) title='线路机'; default_name=entry ;;
@@ -2287,17 +2334,51 @@ menu_deploy_role() (
             esac
         fi
         exit_allowed_source "$listen" "$source" "$protocol" >/dev/null || return 1
-    elif [[ $protocol == vless ]]; then
-        read -r -p '客户端入站监听地址 [0.0.0.0]：' listen || return 1
-        listen=${listen:-0.0.0.0}
-        require_ip "$listen"
     else
-        listen=127.0.0.1
+        case "$protocol" in
+            socks|http) listen=127.0.0.1 ;;
+            *)
+                read -r -p '客户端入站监听地址 [0.0.0.0]：' listen || return 1
+                listen=${listen:-0.0.0.0}
+                require_ip "$listen"
+                ;;
+        esac
     fi
-    if [[ $protocol == socks ]]; then
-        read -r -p '监听端口 [1080]：' port || return 1
-        port=${port:-1080}
+
+    if [[ $protocol == vless && $security == reality ]]; then
+        read -r -p '监听端口 [443]：' port || return 1
+        port=${port:-443}
+        read -r -p 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
+        reality_target_port "$target" >/dev/null || return 1
+        read -r -p '客户端连接的服务器域名或 IP：' host || return 1
+        if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
+        node_args+=(--security reality --target "$target" --host "$host")
+    elif [[ $protocol == shadowsocks ]]; then
+        read -r -p '监听端口 [443]：' port || return 1
+        port=${port:-443}
+        if ip_is_loopback "$listen"; then
+            read -r -p "客户端连接的服务器域名或 IP [$listen]：" host || return 1
+            host=${host:-$listen}
+        else
+            read -r -p '客户端连接的服务器域名或 IP：' host || return 1
+        fi
+        if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
+        node_args+=(--host "$host")
+    elif [[ $protocol == socks || $protocol == http ]]; then
+        local default_port=1080
+        if [[ $protocol == http ]]; then default_port=8080; fi
+        read -r -p "监听端口 [$default_port]：" port || return 1
+        port=${port:-$default_port}
+        if [[ $role != exit ]]; then node_args+=(--host "$listen"); fi
     else
+        if [[ $role != exit ]]; then
+            menu_tls_transport "$protocol" yes transport_args "$preset" || {
+                result=$?
+                [[ $result == 2 ]]
+                return
+            }
+            node_args+=("${transport_args[@]}")
+        fi
         read -r -p 'TLS 监听端口 [443]：' port || return 1
         port=${port:-443}
         read -r -p 'TLS 域名：' domain || return 1
@@ -2359,8 +2440,7 @@ menu_deploy_role() (
     if [[ $role == exit ]]; then
         args+=(--source "$source")
     else
-        args+=(--protocol "$protocol")
-        if [[ $protocol == vless ]]; then args+=(--vision); else args+=(--host "$listen"); fi
+        args+=(--protocol "$protocol" "${node_args[@]}")
     fi
     if [[ $cert_mode != none ]]; then args+=(--cert "$cert_name" --domain "$domain"); fi
     if [[ $role == relay ]]; then
@@ -2373,6 +2453,10 @@ menu_deploy_role() (
     fi
     if ! service_active; then "$BASH" "$SCRIPT_PATH" start || return 1; fi
     "$BASH" "$SCRIPT_PATH" "${args[@]}" || return 1
+    if [[ $protocol == vmess ]]; then
+        printf '部署完成。VMess 的客户端参数可通过 bash xrayctl.sh info %s --show-secret 查看。\n' "$name"
+        return 0
+    fi
     printf '%s\n' '部署完成。连接链接含认证凭据，请妥善保管。'
     "$BASH" "$SCRIPT_PATH" url "$name" default || printf '%s\n' '可在节点菜单中重新导出连接链接。' >&2
 )
@@ -2394,8 +2478,14 @@ menu_deploy_protocol() {
             ;;
     esac
     menu_page "$title" '返回' \
-        "VLESS + TLS + Vision|menu_deploy_wizard $role vless" \
-        "本机 SOCKS5|menu_deploy_wizard $role socks"
+        "VLESS + TLS|menu_deploy_wizard $role vless" \
+        "本机 SOCKS5|menu_deploy_wizard $role socks" \
+        "VLESS REALITY + Vision|menu_deploy_wizard $role vless reality" \
+        "Shadowsocks 2022|menu_deploy_wizard $role shadowsocks" \
+        "Trojan + TLS|menu_deploy_wizard $role trojan" \
+        "VMess + TLS|menu_deploy_wizard $role vmess" \
+        "本机 HTTP 代理|menu_deploy_wizard $role http" \
+        "VLESS + XHTTP + TLS|menu_deploy_wizard $role vless tls xhttp"
 }
 
 menu_deploy() {
@@ -2491,13 +2581,13 @@ main() {
     esac
 
     require_root
+    if [[ $action != install ]]; then require_managed; fi
     need jq flock
     new_workdir
     if [[ $action == install ]]; then
         install_or_update "$action" "$@"
         return
     fi
-    require_managed
     if [[ $action == log ]]; then
         [[ ! -e $BASE/uninstalled ]] || die "服务已卸载，配置保留；重新安装需手动迁移"
         show_logs "$@"
