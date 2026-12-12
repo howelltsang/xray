@@ -179,62 +179,16 @@ normalize_cidr() {
     fi
 }
 
-install_tool() (
-    require_root
-    if (( $# > 1 )) || { (( $# == 1 )) && [[ $1 != --replace ]]; }; then
-        usage_error '用法：xrayctl install-tool [--replace]'
-    fi
-
-    local tool_home=/usr/local/lib/xrayctl tool_link=/usr/local/bin/xrayctl
-    local stage= old= lock_fd
-    install -d -m 755 /usr/local/lib /usr/local/bin
-    exec {lock_fd}>/run/lock/xrayctl-tool.lock
-    flock -x "$lock_fd"
-    if [[ -e $tool_home || -L $tool_home || -e $tool_link || -L $tool_link ]]; then
-        [[ ${1:-} == --replace && -d $tool_home && ! -L $tool_home && -f $tool_home/.managed &&
-           -L $tool_link && $(readlink -- "$tool_link") == "$tool_home/bin/xrayctl" ]] ||
-            die '存在其他管理工具，拒绝覆盖'
-    fi
-
-    stage=$(mktemp -d /usr/local/lib/.xrayctl.XXXXXXXX)
-    trap '
-        if [[ -n $old && ! -e $tool_home ]]; then
-            mv -T -- "$old" "$tool_home"
-        fi
-        rm -rf -- "$stage"
-    ' EXIT
-    install -d -m 755 "$stage/bin"
-    install -m 755 -- "$SCRIPT_PATH" "$stage/bin/xrayctl"
-    printf '%s\n' "$VERSION" > "$stage/.managed"
-    chmod 644 "$stage/.managed"
-    chmod 755 "$stage"
-    "$stage/bin/xrayctl" help >/dev/null
-    if [[ -d $tool_home ]]; then
-        old=$(mktemp -d /usr/local/lib/.xrayctl-old.XXXXXXXX)
-        rmdir -- "$old"
-        mv -T -- "$tool_home" "$old"
-    fi
-    mv -T -- "$stage" "$tool_home"
-    if [[ ! -L $tool_link ]] && ! ln -s -- "$tool_home/bin/xrayctl" "$tool_link"; then
-        rm -rf -- "$tool_home"
-        die '无法创建管理工具命令链接'
-    fi
-    if [[ -n $old ]]; then
-        rm -rf -- "$old"
-    fi
-    printf '%s\n' '管理工具已安装。可运行 xrayctl help / xrayctl doctor。'
-)
-
 certificate_command() {
     local operation=${1:-} name base=$CONF_DIR/certs directory chain= key= stage path email
     local public_key private_public_key
     local -a operands=()
     local -A options=()
-    [[ -n $operation ]] || usage_error '用法：xrayctl cert {list|import|issue|renew}'
+    [[ -n $operation ]] || usage_error '用法：bash xrayctl.sh cert {list|import|issue|renew}'
     shift
     case "$operation" in
         list)
-            (( $# == 0 )) || usage_error '用法：xrayctl cert list'
+            (( $# == 0 )) || usage_error '用法：bash xrayctl.sh cert list'
             for path in "$base"/*/fullchain.pem; do
                 [[ -f $path ]] || continue
                 directory=${path%/*}
@@ -245,7 +199,7 @@ certificate_command() {
         import)
             need openssl
             parse_options '--chain --key' '' "$@"
-            (( ${#operands[@]} == 1 )) || usage_error '用法：xrayctl cert import NAME --chain FILE --key FILE'
+            (( ${#operands[@]} == 1 )) || usage_error '用法：bash xrayctl.sh cert import NAME --chain FILE --key FILE'
             name=${operands[0]}
             require_tag "$name"
             chain=${options[--chain]-}
@@ -275,7 +229,7 @@ certificate_command() {
             parse_options '--email' '' "$@"
             email=${options[--email]-}
             (( ${#operands[@]} == 1 )) && [[ -n $email ]] ||
-                usage_error '用法：xrayctl cert issue DOMAIN --email EMAIL'
+                usage_error '用法：bash xrayctl.sh cert issue DOMAIN --email EMAIL'
             [[ ${operands[0]} =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || die '无效域名'
             need certbot
             certbot certonly --standalone --non-interactive --agree-tos --email "$email" -d "${operands[0]}"
@@ -283,7 +237,7 @@ certificate_command() {
             ;;
         renew)
             (( $# == 0 )) || { (( $# == 1 )) && [[ $1 == --dry-run ]]; } ||
-                usage_error '用法：xrayctl cert renew [--dry-run]'
+                usage_error '用法：bash xrayctl.sh cert renew [--dry-run]'
             need certbot
             certbot renew "$@"
             printf '%s\n' '导入已续期的证书后可更新节点。'
@@ -295,7 +249,7 @@ certificate_command() {
 firewall_command() {
     local operation=${1:-} table=xrayctl_guard exists=no port= network source
     local -a networks=()
-    [[ -n $operation ]] || usage_error '用法：xrayctl firewall {show|apply|remove}'
+    [[ -n $operation ]] || usage_error '用法：bash xrayctl.sh firewall {show|apply|remove}'
     shift
     need nft
     if nft list table inet "$table" >/dev/null 2>&1; then
@@ -303,11 +257,11 @@ firewall_command() {
     fi
     case "$operation" in
         show)
-            (( $# == 0 )) || usage_error '用法：xrayctl firewall show'
+            (( $# == 0 )) || usage_error '用法：bash xrayctl.sh firewall show'
             nft list table inet "$table"
             ;;
         remove)
-            (( $# == 1 )) && [[ $1 == --yes ]] || usage_error '用法：xrayctl firewall remove --yes'
+            (( $# == 1 )) && [[ $1 == --yes ]] || usage_error '用法：bash xrayctl.sh firewall remove --yes'
             if [[ $exists == yes ]]; then
                 nft delete table inet "$table"
             fi
@@ -336,7 +290,7 @@ firewall_command() {
                 networks+=("$network")
             done
             [[ -n $port ]] && (( ${#networks[@]} > 0 )) ||
-                usage_error '用法：xrayctl firewall apply PORT --allow CIDR [--allow CIDR]'
+                usage_error '用法：bash xrayctl.sh firewall apply PORT --allow CIDR [--allow CIDR]'
             (( port != 22 )) || die '拒绝管理默认 SSH 端口'
             {
                 if [[ $exists == yes ]]; then
@@ -907,7 +861,6 @@ update_core() {
     case $component in
         core) members=(xray "${members[@]}") ;;
         geo) ;;
-        tool) die '工具更新使用审核过的本地脚本，不下载远程代码' ;;
         *) die '无效的更新组件' ;;
     esac
     lock_manager
@@ -1443,9 +1396,9 @@ show_help() {
         '')
             cat <<'HELP'
 Xrayctl 1.0.0  Debian 13 Xray 管理工具
-用法：xrayctl [命令 [参数]]
+用法：bash xrayctl.sh [命令 [参数]]
 
-  安装与更新   install-tool install update uninstall
+  内核部署     install update uninstall
   节点与用户   add list info edit delete enable disable user url qr
   配置与网络   outbound route dns config cert firewall
   服务与日志   start stop restart status test log
@@ -1453,56 +1406,56 @@ Xrayctl 1.0.0  Debian 13 Xray 管理工具
   诊断与工具   doctor version port uuid key core
   帮助与菜单   help menu
 
-直接运行可进入交互菜单。使用 xrayctl help 命令查看具体用法。
+在终端运行 bash xrayctl.sh 或 bash xrayctl.sh menu 可进入交互菜单。
+在 help 后加上命令名可查看用法，例如 bash xrayctl.sh help add。
 HELP
             ;;
-        install-tool) printf '用法：xrayctl install-tool [--replace]\n' ;;
-        install) printf '用法：xrayctl install --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
-        update) printf '用法：xrayctl update {core|geo} --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
-        uninstall) printf '用法：xrayctl uninstall --yes\n' ;;
+        install) printf '用法：bash xrayctl.sh install --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
+        update) printf '用法：bash xrayctl.sh update {core|geo} --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
+        uninstall) printf '用法：bash xrayctl.sh uninstall --yes\n' ;;
         add)
             cat <<'HELP'
-用法：xrayctl add TAG [--json FILE] [--host HOST] [--disabled]
-用法：xrayctl add TAG --protocol {vless|trojan|vmess|socks|http} [--port PORT] [--listen IP]
-                   [--user NAME] [--transport {raw|ws|xhttp}] [--path PATH]
-                   [--cert NAME --domain DOMAIN] [--vision] [--allow-cleartext]
+用法：bash xrayctl.sh add TAG [--json FILE] [--host HOST] [--disabled]
+用法：bash xrayctl.sh add TAG --protocol {vless|trojan|vmess|socks|http} [--port PORT] [--listen IP]
+                           [--user NAME] [--transport {raw|ws|xhttp}] [--path PATH]
+                           [--cert NAME --domain DOMAIN] [--vision] [--allow-cleartext]
 监听地址默认为 127.0.0.1。XHTTP 可用于 VLESS，Vision 需要 VLESS RAW。
 HELP
             ;;
-        edit) printf '用法：xrayctl edit TAG [--json FILE] [--host HOST]\n' ;;
-        info) printf '用法：xrayctl info TAG [--show-secret]\n' ;;
-        delete|enable|disable) printf '用法：xrayctl %s TAG\n' "$topic" ;;
-        url|qr) printf '用法：xrayctl %s TAG USER\n' "$topic" ;;
+        edit) printf '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST]\n' ;;
+        info) printf '用法：bash xrayctl.sh info TAG [--show-secret]\n' ;;
+        delete|enable|disable) printf '用法：bash xrayctl.sh %s TAG\n' "$topic" ;;
+        url|qr) printf '用法：bash xrayctl.sh %s TAG USER\n' "$topic" ;;
         user)
-            printf '%s\n' '用法：xrayctl user list TAG' \
-                '用法：xrayctl user {add|delete|enable|disable} TAG USER'
+            printf '%s\n' '用法：bash xrayctl.sh user list TAG' \
+                '用法：bash xrayctl.sh user {add|delete|enable|disable} TAG USER'
             ;;
         outbound)
-            printf '%s\n' '用法：xrayctl outbound {add|edit} TAG {--json FILE|--type direct|--type block}' \
-                '用法：xrayctl outbound {delete|default} TAG' '用法：xrayctl outbound list'
+            printf '%s\n' '用法：bash xrayctl.sh outbound {add|edit} TAG {--json FILE|--type direct|--type block}' \
+                '用法：bash xrayctl.sh outbound {delete|default} TAG' '用法：bash xrayctl.sh outbound list'
             ;;
         route)
-            printf '%s\n' '用法：xrayctl route {list|add --json FILE|edit INDEX --json FILE|delete INDEX|move INDEX TO}'
+            printf '%s\n' '用法：bash xrayctl.sh route {list|add --json FILE|edit INDEX --json FILE|delete INDEX|move INDEX TO}'
             ;;
-        dns) printf '用法：xrayctl dns {show|edit --json FILE}\n' ;;
-        config) printf '用法：xrayctl config {show [--show-secret]|import --json FILE|recover}\n' ;;
+        dns) printf '用法：bash xrayctl.sh dns {show|edit --json FILE}\n' ;;
+        config) printf '用法：bash xrayctl.sh config {show [--show-secret]|import --json FILE|recover}\n' ;;
         cert)
-            printf '%s\n' '用法：xrayctl cert list' \
-                '用法：xrayctl cert import NAME --chain FILE --key FILE' \
-                '用法：xrayctl cert issue DOMAIN --email EMAIL' '用法：xrayctl cert renew [--dry-run]'
+            printf '%s\n' '用法：bash xrayctl.sh cert list' \
+                '用法：bash xrayctl.sh cert import NAME --chain FILE --key FILE' \
+                '用法：bash xrayctl.sh cert issue DOMAIN --email EMAIL' '用法：bash xrayctl.sh cert renew [--dry-run]'
             ;;
         firewall)
-            printf '%s\n' '用法：xrayctl firewall {show|remove --yes}' \
-                '用法：xrayctl firewall apply PORT --allow CIDR [--allow CIDR]'
+            printf '%s\n' '用法：bash xrayctl.sh firewall {show|remove --yes}' \
+                '用法：bash xrayctl.sh firewall apply PORT --allow CIDR [--allow CIDR]'
             ;;
-        log) printf '用法：xrayctl log [--lines N] [--follow]\n' ;;
-        restore) printf '用法：xrayctl restore BACKUP_ID\n' ;;
-        core) printf '用法：xrayctl core {version|help|uuid|x25519|vlessenc} [参数]\n' ;;
-        key) printf '用法：xrayctl key {x25519|password|shortid}\n' ;;
-        port) printf '用法：xrayctl port PORT\n' ;;
-        help) printf '用法：xrayctl help [命令]\n' ;;
+        log) printf '用法：bash xrayctl.sh log [--lines N] [--follow]\n' ;;
+        restore) printf '用法：bash xrayctl.sh restore BACKUP_ID\n' ;;
+        core) printf '用法：bash xrayctl.sh core {version|help|uuid|x25519|vlessenc} [参数]\n' ;;
+        key) printf '用法：bash xrayctl.sh key {x25519|password|shortid}\n' ;;
+        port) printf '用法：bash xrayctl.sh port PORT\n' ;;
+        help) printf '用法：bash xrayctl.sh help [命令]\n' ;;
         menu|version|doctor|list|start|stop|restart|status|test|backup|backups|rollback|uuid)
-            printf '用法：xrayctl %s\n' "$topic"
+            printf '用法：bash xrayctl.sh %s\n' "$topic"
             ;;
         *) usage_error "未知命令 $topic" ;;
     esac
@@ -1544,7 +1497,7 @@ doctor() {
 require_no_arguments() {
     local name=$1
     shift
-    (( $# == 0 )) || usage_error "用法：xrayctl $name"
+    (( $# == 0 )) || usage_error "用法：bash xrayctl.sh $name"
 }
 
 install_or_update() {
@@ -1552,10 +1505,9 @@ install_or_update() {
     shift
     if [[ $action == update ]]; then
         component=${1:-}
-        [[ $component == core || $component == geo || $component == tool ]] ||
-            usage_error '用法：xrayctl update {core|geo} --version TAG'
+        [[ $component == core || $component == geo ]] ||
+            usage_error '用法：bash xrayctl.sh update {core|geo} --version TAG'
         shift
-        [[ $component != tool ]] || die '使用 install-tool --replace 更新本地管理工具'
     fi
     while (( $# )); do
         option=$1
@@ -1681,7 +1633,7 @@ interactive_menu() {
     local -a menu_args
     printf '%s\n' "Xrayctl $VERSION" \
         '1. 基础与诊断' '2. 节点' '3. 用户' '4. 配置与网络' \
-        '5. 服务与日志' '6. 安装、更新与备份' '7. 工具' '8. 引导创建节点' '0. 退出' \
+        '5. 服务与日志' '6. 内核安装、更新与备份' '7. 工具' '8. 引导创建节点' '0. 退出' \
         '可直接输入命令和参数。'
     while read -r -p 'xrayctl> ' input; do
         case "$input" in
@@ -1691,7 +1643,7 @@ interactive_menu() {
             3) printf '%s\n' 'user' ;;
             4) printf '%s\n' 'outbound route dns config cert firewall' ;;
             5) printf '%s\n' 'start stop restart status log test' ;;
-            6) printf '%s\n' 'install-tool install update backup backups restore rollback uninstall' ;;
+            6) printf '%s\n' 'install update backup backups restore rollback uninstall' ;;
             7) printf '%s\n' 'uuid key port core' ;;
             8) menu_add ;;
             *)
@@ -1736,10 +1688,6 @@ main() {
             interactive_menu
             return
             ;;
-        install-tool)
-            install_tool "$@"
-            return
-            ;;
         version)
             require_no_arguments "$action" "$@"
             printf 'xrayctl %s\n' "$VERSION"
@@ -1757,14 +1705,14 @@ main() {
             return
             ;;
         port)
-            (( $# == 1 )) || usage_error '用法：xrayctl port PORT'
+            (( $# == 1 )) || usage_error '用法：bash xrayctl.sh port PORT'
             require_port "$1"
             need ss
             ss -lntu sport = ":$((10#$1))"
             return
             ;;
         key)
-            (( $# == 1 )) || usage_error '用法：xrayctl key {password|shortid|x25519}'
+            (( $# == 1 )) || usage_error '用法：bash xrayctl.sh key {password|shortid|x25519}'
             case "$1" in
                 password) random_password 32; return ;;
                 shortid) need openssl; openssl rand -hex 8; return ;;
@@ -1798,7 +1746,7 @@ main() {
     case "$action" in
         update) install_or_update "$action" "$@" ;;
         uninstall)
-            (( $# == 1 )) && [[ $1 == --yes ]] || usage_error '用法：xrayctl uninstall --yes'
+            (( $# == 1 )) && [[ $1 == --yes ]] || usage_error '用法：bash xrayctl.sh uninstall --yes'
             uninstall_core
             ;;
         start|stop|restart)
@@ -1827,7 +1775,7 @@ main() {
         firewall) firewall_command "$@" ;;
         *)
             if [[ $action == config && ${1:-} == recover ]]; then
-                (( $# == 1 )) || usage_error '用法：xrayctl config recover'
+                (( $# == 1 )) || usage_error '用法：bash xrayctl.sh config recover'
                 recover_transactions
                 printf '%s\n' '恢复检查完成'
                 return
@@ -1849,7 +1797,7 @@ main() {
                     done
                     ;;
                 restore)
-                    (( $# == 1 )) || usage_error '用法：xrayctl restore BACKUP_ID'
+                    (( $# == 1 )) || usage_error '用法：bash xrayctl.sh restore BACKUP_ID'
                     restore_backup "$1"
                     ;;
                 rollback)
