@@ -4,6 +4,7 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 VERSION=1.0.0
+PROJECT_SOURCE_URL=https://github.com/howelltsang/xray
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
 BASE=/var/lib/xrayctl
 CONF_DIR=/usr/local/etc/xray
@@ -1737,8 +1738,8 @@ show_help() {
     local topic=${1:-}
     case "$topic" in
         '')
+            printf 'Xrayctl %s  Debian 13 Xray 管理工具\n项目来源  %s\n' "$VERSION" "$PROJECT_SOURCE_URL"
             cat <<'HELP'
-Xrayctl 1.0.0  Debian 13 Xray 管理工具
 用法：bash xrayctl.sh [命令 [参数]]
 
   内核部署     install update uninstall
@@ -2292,7 +2293,10 @@ menu_show_page() {
         printf '\n%s%s%s' "${menu_muted:-}" "$parent_path" "${menu_reset:-}"
     fi
     menu_heading "$title"
-    if [[ -z $parent_path ]]; then menu_service_summary; fi
+    if [[ -z $parent_path ]]; then
+        printf '  项目来源  %s\n' "$PROJECT_SOURCE_URL"
+        menu_service_summary
+    fi
     for item; do
         menu_item "$number" "${item%%|*}"
         number=$((number + 1))
