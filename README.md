@@ -2,7 +2,7 @@
 
 在 Debian 13 上部署和管理 Xray，支持单台 VPS 和双 VPS。下载 `xrayctl.sh` 后直接运行即可使用数字菜单或命令行，无需安装管理工具。Xray 服务以独立的 `xray` 用户运行。
 
-[首次部署](#首次部署) · [日常管理](#日常管理) · [命令行用法](#命令行用法) · [支持的协议](#支持的协议)
+[首次部署](#首次部署) · [日常管理](#日常管理) · [命令行用法](#命令行用法) · [支持的协议](#支持的协议) · [技术栈](#技术栈) · [致谢](#致谢)
 
 ## 首次部署
 
@@ -169,6 +169,18 @@ sudo bash xrayctl.sh url entry default
 - Shadowsocks 2022 客户端需支持 AEAD-2022 多用户认证。
 - Hysteria、WireGuard 等可通过 `add TAG --json FILE` 或 `outbound add TAG --json FILE` 导入所选内核支持的原生配置。将 JSON 文件权限设为 `600`。
 
-## 参考资料
+## 技术栈
 
-管理操作参考 233boy/Xray，脚本独立实现，配置格式遵循 Xray 官方文档。[233boy/Xray](https://github.com/233boy/Xray) · [Xray 配置文档](https://xtls.github.io/en/config/)
+| 技术 | 在 Xrayctl 中的用途 |
+|---|---|
+| Bash、Debian 13 | 运行安装部署脚本、命令行和数字菜单 |
+| Xray-core、systemd | 处理代理流量，管理 Xray 服务和日志 |
+| JSON、jq、flock | 生成和修改配置，对并发写入加锁 |
+| curl、unzip、SHA-256 | 下载、解压和校验内核发布包 |
+| OpenSSL | 检查证书、匹配私钥并生成随机凭据 |
+| Certbot、Let’s Encrypt（可选） | 用 ACME HTTP-01 签发和续期 TLS 证书 |
+| nftables、qrencode（可选） | 分别用于管理端口访问规则、在本机生成连接二维码 |
+
+## 致谢
+
+感谢 XTLS、Certbot 和 Let’s Encrypt 的维护者与贡献者，提供代理内核、配置文档和证书签发工具与服务。[Xray-core](https://github.com/XTLS/Xray-core) · [Xray 配置文档](https://xtls.github.io/en/config/) · [Certbot](https://eff-certbot.readthedocs.io/en/stable/using.html) · [Let’s Encrypt](https://letsencrypt.org/)
