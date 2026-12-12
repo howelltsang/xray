@@ -1042,12 +1042,65 @@ node_generate_credential() {
 }
 
 node_add() {
+    node_configure add "$@"
+}
+
+initialize_role() {
+    local role=${1:-}
+    case "$role" in
+        standalone|relay|exit) ;;
+        *) show_help init; usage_error '请选择初始化模式 standalone、relay 或 exit' ;;
+    esac
+    shift
+    initial_state > "$WORK/initial-state.json"
+    engine_json_equal "$STATE" "$WORK/initial-state.json" ||
+        die '初始化模板仅适用于初始配置；请用节点、出站和路由命令管理已有配置'
+    node_configure "$role" "$@"
+}
+
+private_network_prefix() {
+    case "$1" in
+        10.*) printf '8\n' ;;
+        172.1[6-9].*|172.2[0-9].*|172.3[01].*) printf '12\n' ;;
+        192.168.*) printf '16\n' ;;
+        [Ff][CcDd][[:xdigit:]][[:xdigit:]]:*) printf '7\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+exit_allowed_source() {
+    local listen=$1 source=$2 network family cidr minimum
+    require_ip "$listen"
+    [[ $listen != *%* ]] && private_network_prefix "$listen" >/dev/null ||
+        die '落地机须监听加密隧道上的私网 IPv4 或 IPv6 ULA 地址'
+    network=$(normalize_cidr "$source") || die '无效的线路机来源 IP 或 CIDR'
+    family=${network%% *}
+    cidr=${network#* }
+    minimum=$(private_network_prefix "${cidr%/*}") || die '来源须为私网 IPv4 或 IPv6 ULA 地址段'
+    (( ${cidr##*/} >= minimum )) || die '来源 CIDR 超出私网地址段'
+    [[ ( $family == ip && $listen != *:* ) || ( $family == ip6 && $listen == *:* ) ]] ||
+        die '来源和监听地址须使用相同 IP 版本'
+    printf '%s\n' "$cidr"
+}
+
+node_configure() {
+    local mode=$1
+    shift
     local -a operands=()
     local -A options=()
-    local node_tag protocol port listen user transport vision cert domain path host input disabled
-    parse_options '--protocol --port --listen --user --transport --cert --domain --path --json --host' \
-        '--vision --allow-cleartext --disabled' "$@"
-    [[ ${#operands[@]} == 1 ]] || die '用法：add TAG [选项]'
+    local -a upstream_arg=(--argjson upstream '[]')
+    local node_tag protocol port listen user transport vision cert domain path host input disabled source=
+    local value_options='--protocol --port --listen --user --transport --cert --domain --path --json --host'
+    local switches='--vision --allow-cleartext --disabled'
+    case "$mode" in
+        relay) value_options+=' --upstream' ;;
+        exit) value_options='--listen --port --user --source'; switches= ;;
+    esac
+    parse_options "$value_options" "$switches" "$@"
+    if [[ ${#operands[@]} != 1 ]]; then
+        if [[ $mode == add ]]; then die '用法：add TAG [选项]'; fi
+        usage_error '请指定一个节点名，详见 bash xrayctl.sh help init'
+    fi
     node_tag=${operands[0]}
     require_tag "$node_tag"
     protocol=${options[--protocol]-vless}
@@ -1062,6 +1115,23 @@ node_add() {
     host=${options[--host]:-$domain}
     input=${options[--json]-}
     disabled=${options[--disabled]-false}
+    case "$mode" in
+        relay)
+            [[ -n ${options[--upstream]-} ]] || usage_error '线路机初始化需要 --upstream FILE'
+            load_private_json "${options[--upstream]}" > "$WORK/init-upstream.json"
+            jq -e '.protocol | strings | select(length > 0 and . != "freedom" and . != "blackhole" and . != "dns" and . != "loopback")' \
+                -- "$WORK/init-upstream.json" >/dev/null || die '上游文件须定义一个可转发流量的 Xray 出站'
+            upstream_arg=(--slurpfile upstream "$WORK/init-upstream.json")
+            ;;
+        exit)
+            [[ -n ${options[--listen]-} && -n ${options[--source]-} ]] ||
+                usage_error '落地机初始化需要 --listen IP 和 --source IP/CIDR'
+            source=$(exit_allowed_source "$listen" "${options[--source]}") || return
+            protocol=socks
+            port=${options[--port]-1080}
+            host=$listen
+            ;;
+    esac
     case $protocol in vless|trojan|vmess|socks|http) ;; *) die '协议需要通过 JSON 导入' ;; esac
     case $transport in raw|xhttp|ws) ;; *) die '不支持此传输方式' ;; esac
     require_port "$port"
@@ -1073,7 +1143,7 @@ node_add() {
         require_ip "$listen"
         case $protocol in
             socks|http)
-                if [[ ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
+                if [[ $mode != exit && ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
                     die '明文代理仅默认允许回环；私网或加密隧道地址需 --allow-cleartext'
                 fi
                 ;;
@@ -1116,7 +1186,17 @@ node_add() {
         .config.inbounds += [($inbound[0] | .tag = $tag)]
         | if $host != "" then .advertise[$tag] = $host else . end
         | if $disabled then .disabled_nodes += [$tag] else . end
-    ' --arg tag "$node_tag" --slurpfile inbound "$WORK/node.json" --arg host "$host" --argjson disabled "$disabled"
+        | if $mode == "relay" then
+            .config.outbounds += [($upstream[0] | .tag = "upstream")]
+            | .config.routing.rules += [{type: "field", inboundTag: [$tag], outboundTag: "upstream"}]
+          elif $mode == "exit" then
+            .config.routing.rules += [
+              {type: "field", inboundTag: [$tag], sourceIP: [$source], outboundTag: "direct"},
+              {type: "field", inboundTag: [$tag], outboundTag: "block"}
+            ]
+          else . end
+    ' --arg tag "$node_tag" --slurpfile inbound "$WORK/node.json" --arg host "$host" --argjson disabled "$disabled" \
+        --arg mode "$mode" --arg source "$source" "${upstream_arg[@]}"
 }
 
 node_edit() {
@@ -1399,6 +1479,7 @@ Xrayctl 1.0.0  Debian 13 Xray 管理工具
 用法：bash xrayctl.sh [命令 [参数]]
 
   内核部署     install update uninstall
+  角色初始化   init
   节点与用户   add list info edit delete enable disable user url qr
   配置与网络   outbound route dns config cert firewall
   服务与日志   start stop restart status test log
@@ -1413,6 +1494,20 @@ HELP
         install) printf '用法：bash xrayctl.sh install --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
         update) printf '用法：bash xrayctl.sh update {core|geo} --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
         uninstall) printf '用法：bash xrayctl.sh uninstall --yes\n' ;;
+        init)
+            cat <<'HELP'
+用法：bash xrayctl.sh init standalone TAG [add 选项]
+用法：bash xrayctl.sh init relay TAG --upstream FILE [add 选项]
+用法：bash xrayctl.sh init exit TAG --listen IP --source IP/CIDR [--port PORT] [--user USER]
+
+安装内核后，在初始配置上任选一种模板。
+standalone 创建入站，沿用默认直连出站。add 选项见 help add。
+relay 创建入站和上游出站，只将该入站的流量发往上游。
+      FILE 为权限不宽于 600 的原生出站 JSON。普通 SOCKS 上游须经加密隧道。
+exit 在加密隧道的私网地址创建认证 SOCKS5，限制来源后直连，默认 TCP 1080。
+     需要限制主机 TCP 连接时，可另用 firewall apply。
+HELP
+            ;;
         add)
             cat <<'HELP'
 用法：bash xrayctl.sh add TAG [--json FILE] [--host HOST] [--disabled]
@@ -1808,6 +1903,13 @@ menu_tools() {
         '生成 VLESS 加密配置|core vlessenc'
 }
 
+menu_initialize() {
+    menu_page '部署初始化' '返回' \
+        '独立节点|init standalone|节点名与 add 选项（如 node1 --cert tls1 --domain proxy.example.com）|yes' \
+        '线路机|init relay|节点名 --upstream FILE 与 add 选项|yes' \
+        '落地机|init exit|节点名 --listen 隧道地址 --source 线路机 IP/CIDR [--port PORT] [--user USER]|yes'
+}
+
 interactive_menu() {
     if [[ ! -t 0 ]]; then
         show_help
@@ -1821,7 +1923,8 @@ interactive_menu() {
         '服务与日志|menu_service' \
         '内核安装、更新与备份|menu_maintenance' \
         '工具|menu_tools' \
-        '引导创建节点|menu_add' || true
+        '引导创建节点|menu_add' \
+        '部署初始化|menu_initialize' || true
 }
 
 main() {
@@ -1887,7 +1990,7 @@ main() {
                 *) usage_error "未知密钥类型 $1" ;;
             esac
             ;;
-        install|update|uninstall|backup|backups|restore|rollback|start|stop|restart|status|test|log|core|\
+        install|update|uninstall|init|backup|backups|restore|rollback|start|stop|restart|status|test|log|core|\
         list|add|info|edit|delete|disable|enable|url|qr|user|outbound|route|dns|config|cert|firewall) ;;
         *) usage_error "未知命令 $action" ;;
     esac
@@ -1950,6 +2053,7 @@ main() {
             [[ ! -e $JOURNAL && ! -e $UPDATE_JOURNAL ]] ||
                 die '存在中断事务，先执行 config recover'
             case "$action" in
+                init) initialize_role "$@" ;;
                 backup)
                     require_no_arguments "$action" "$@"
                     create_backup "$STATE"
