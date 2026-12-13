@@ -2693,7 +2693,7 @@ wizard_probe_config() {
         | ($node.settings[$field] | map(select((user_name // "") as $member | ($disabled | index($member)) == null))) as $users
         | (first($users[] | select(user_name == "default")) // $users[0] // error("没有已启用的用户")) as $user
         | {address: $address, port: $node.port} as $server
-        | if $protocol == "vless" then
+        | (if $protocol == "vless" then
             {vnext: [$server + {users: [{id: $user.id, encryption: "none", flow: ($user.flow // "")}]}]}
           elif $protocol == "vmess" then {vnext: [$server + {users: [{id: $user.id, security: "auto"}]}]}
           elif $protocol == "trojan" then $server + {password: $user.password}
@@ -2701,7 +2701,7 @@ wizard_probe_config() {
             if ($node.settings.method | IN("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm")) and $user.address == null
             then $server + {method: $node.settings.method, password: ($node.settings.password + ":" + $user.password)}
             else error("此 Shadowsocks 配置需要使用外部客户端测试") end
-          else {servers: [$server + {users: [{user: $user.user, pass: $user.pass}]}]} end as $settings
+          else {servers: [$server + {users: [{user: $user.user, pass: $user.pass}]}]} end) as $settings
         | ($node.streamSettings // {})
         | if .security == "tls" and $host == "" then error("请先填写 TLS 节点的连接域名") else . end
         | {log: {loglevel: "error"},
