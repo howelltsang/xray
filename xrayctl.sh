@@ -4045,6 +4045,9 @@ menu_execute() {
             ;;
         wireguard/link/*/4|wireguard/link/*/5) next_step='复制上面的 wireguard:// 配对链接，在线路机选 9 → 2，选好入站协议后粘贴。' ;;
         wireguard/invite/*/3|wireguard/invite/*/4) next_step='在线路机从 9 → 2 导入待配对链接，再回落地机用 1 → 3 登记回传链接。' ;;
+        url/*/*/3)
+            if [[ $title == '落地机连接链接' ]]; then next_step='复制上面的链接，在线路机从 9 → 2 导入。'; fi
+            ;;
         wireguard/relay-link//2) next_step='可在部署落地机时填入此线路机配对链接。' ;;
         wireguard/relay-link/*/3) next_step='在落地机用 1 → 3 登记此线路机回传链接。' ;;
         wizard/probe/*/3|wizard/probe/*/4|wizard/relay/*/5) result_page=last ;;
@@ -5542,6 +5545,57 @@ menu_wizard_test_tools() {
     done
 }
 
+menu_wizard_exit_link() {
+    local tag=$1 node=$2 mode=$3 protocol host user peers rows choice i
+    local -a fields keys
+    mapfile -t fields < <(jq -r '.protocol, .host, .user, .peers' <<< "$node")
+    protocol=${fields[0]} host=${fields[1]} user=${fields[2]} peers=${fields[3]}
+    if [[ $protocol == wireguard ]]; then
+        if ! wireguard_host_valid "$host"; then
+            menu_screen '落地机连接链接'
+            menu_read '线路机可访问的落地机 IP 或域名（仅用于本次导出，留空返回）：' host || return 1
+            [[ -n $host ]] || return 0
+        fi
+        if [[ $mode == invite ]] || (( peers == 0 )); then
+            menu_execute '落地机待配对链接' wireguard invite "$tag" "$host"
+        elif (( peers == 1 )); then
+            menu_execute '落地机已配对链接' wireguard link "$tag" "$host"
+        else
+            rows=$("$BASH" "$SCRIPT_PATH" wireguard peer list "$tag") || return 1
+            mapfile -t keys < <(jq -r '.[].publicKey' <<< "$rows")
+            if (( ${#keys[@]} == 0 )); then
+                menu_execute '落地机待配对链接' wireguard invite "$tag" "$host"
+                return
+            fi
+            menu_screen '选择线路机'
+            for i in "${!keys[@]}"; do menu_item "$((i + 1))" "${keys[i]}"; done
+            menu_item 0 '返回'
+            while menu_read '线路机编号（留空返回）：' choice; do
+                [[ -n $choice && $choice != 0 ]] || return 0
+                if [[ $choice =~ ^[1-9][0-9]{0,2}$ ]] && (( choice <= ${#keys[@]} )); then
+                    menu_execute '落地机已配对链接' wireguard link "$tag" "$host" "${keys[choice-1]}"
+                    return
+                fi
+                print_error '请选择列出的线路机编号。'
+            done
+            return 1
+        fi
+    else
+        if [[ -z $user ]]; then
+            menu_screen '落地机连接链接'
+            print_error '此节点没有启用的用户，请先在主菜单 4「用户」中配置。'
+            menu_read '按 Enter 返回：' choice
+            return
+        fi
+        if [[ -z $host ]]; then
+            menu_wizard_do host "$tag" exit || return 1
+            node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
+            [[ -n $(jq -r .host <<< "$node") ]] || return 0
+        fi
+        menu_execute '落地机连接链接' url "$tag" "$user"
+    fi
+}
+
 menu_wizard_do() {
     local operation=$1 tag=$2 role=$3 node value answer host security protocol port user upstream suggested status
     local -a fields
@@ -5589,18 +5643,8 @@ menu_wizard_do() {
         reply)
             if [[ -n $upstream ]]; then menu_execute '线路机回传链接' wireguard relay-link "$upstream"; fi
             ;;
-        invite)
-            if [[ -z $host ]]; then menu_wizard_do host "$tag" "$role"; return; fi
-            menu_execute '导出落地机待配对链接' wireguard invite "$tag"
-            ;;
+        exit-link|invite) menu_wizard_exit_link "$tag" "$node" "$operation" ;;
         pair) menu_pair_wireguard "$tag" ;;
-        bound)
-            if [[ -z $host ]]; then menu_wizard_do host "$tag" "$role"; return; fi
-            menu_screen '导出已配对链接'
-            menu_read '线路机公钥（只有一个对端时可留空）：' value || return 1
-            if [[ -n $value ]]; then menu_execute '导出已配对链接' wireguard link "$tag" "$host" "$value"
-            else menu_execute '导出已配对链接' wireguard link "$tag" "$host"; fi
-            ;;
         source)
             menu_screen '设置允许的线路机地址'
             menu_read '线路机来源 IP 或 CIDR（留空返回）：' value || return 1
@@ -5673,14 +5717,13 @@ menu_wizard_links() {
             fi
             ;;
         exit)
+            choices+=("重新导出落地机链接|menu_wizard_do exit-link $tag $role")
             if jq -e '.protocol == "wireguard"' <<< "$node" >/dev/null; then
                 choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"
-                          "重新导出落地机待配对链接|menu_wizard_do invite $tag $role"
-                          "导出已配对链接|menu_wizard_do bound $tag $role"
+                          "为新线路机导出待配对链接|menu_wizard_do invite $tag $role"
                           "设置直连出站|menu_wizard_do route $tag $role")
             else
-                choices+=("允许的线路机来源地址|menu_wizard_do source $tag $role"
-                          "导出落地机链接|menu_wizard_do export $tag $role")
+                choices+=("允许的线路机来源地址|menu_wizard_do source $tag $role")
             fi
             ;;
         standalone)
@@ -5809,8 +5852,7 @@ menu_wizard_node() {
         elif [[ $role == exit && $pairing == waiting ]]; then
             operation=pair next='粘贴线路机回传链接'
         elif [[ $role == exit ]] && wizard_probe_verified "$tag"; then
-            if [[ $protocol == wireguard ]]; then operation=bound next='导出已配对链接'
-            else operation=export next='导出落地机链接'; fi
+            operation=exit-link next='查看落地机连接链接'
         elif [[ $role != exit ]] && wizard_probe_verified "$tag"; then
             operation=export next='导出客户端链接或参数'
         else
@@ -5822,9 +5864,9 @@ menu_wizard_node() {
                  "修改节点参数或服务|menu_wizard_settings $role $tag"
                  "连接与路由|menu_wizard_links $role $tag"
                  "重新检查|menu_wizard_do check $tag $role")
-        if [[ $role == exit && $protocol == wireguard ]]; then
-            if [[ $operation != pair ]]; then choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"); fi
-            choices+=("重新导出落地机链接|menu_wizard_do invite $tag $role")
+        if [[ $role == exit ]]; then
+            if [[ $protocol == wireguard && $operation != pair ]]; then choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"); fi
+            choices+=("重新导出落地机链接|menu_wizard_do exit-link $tag $role")
         fi
         choices+=("创建其他$(menu_wizard_role_name "$role")|menu_wizard_new_role $role")
         if menu_page "$title" '返回' --step --guide "$guide" "${choices[@]}"; then continue; else status=$?; fi
