@@ -25,6 +25,8 @@ SYSTEM_WG_INTERFACE=xrayctl-wg
 SYSTEM_WG_CONFIG=/etc/wireguard/$SYSTEM_WG_INTERFACE.conf
 SYSTEM_WG_SERVICE=wg-quick@$SYSTEM_WG_INTERFACE.service
 SYSTEM_WG_ORDER=/etc/systemd/system/$SYSTEM_WG_SERVICE.d/xrayctl.conf
+IPV6_SYSCTL_DIR=/proc/sys/net/ipv6/conf
+IPV6_SYSCTL_CONFIG=/etc/sysctl.d/99-z-xrayctl-ipv6.conf
 WORK=
 
 terminal_color_enabled() {
@@ -597,6 +599,93 @@ firewall_wireguard_command() {
         nft -c -f "$rules" || return 1
         nft -f "$rules" || return 1
         printf '已设置 UDP %s 的本机 WireGuard 来源限制。\n' "$port"
+    fi
+}
+
+ipv6_config() {
+    printf '%s\n' '# Managed by xrayctl for host IPv6' \
+        "net.ipv6.conf.default.disable_ipv6 = $1" "net.ipv6.conf.all.disable_ipv6 = $1"
+}
+
+ipv6_saved_mode() {
+    if [[ -L $IPV6_SYSCTL_CONFIG ]]; then printf '%s\n' foreign
+    elif [[ ! -e $IPV6_SYSCTL_CONFIG ]]; then printf '%s\n' unset
+    elif [[ -f $IPV6_SYSCTL_CONFIG ]] && cmp -s -- "$IPV6_SYSCTL_CONFIG" <(ipv6_config 0); then printf '%s\n' 0
+    elif [[ -f $IPV6_SYSCTL_CONFIG ]] && cmp -s -- "$IPV6_SYSCTL_CONFIG" <(ipv6_config 1); then printf '%s\n' 1
+    else printf '%s\n' foreign; fi
+}
+
+ipv6_show() {
+    local path mode enabled=0 disabled=0 default_mode
+    if [[ -r $IPV6_SYSCTL_DIR/default/disable_ipv6 ]]; then
+        default_mode=$(<"$IPV6_SYSCTL_DIR/default/disable_ipv6")
+        for path in "$IPV6_SYSCTL_DIR"/*/disable_ipv6; do
+            [[ $path != "$IPV6_SYSCTL_DIR/all/disable_ipv6" && $path != "$IPV6_SYSCTL_DIR/default/disable_ipv6" && -r $path ]] || continue
+            if ! mode=$(cat -- "$path" 2>/dev/null); then continue; fi
+            case "$mode" in 0) enabled=$((enabled + 1)) ;; 1) disabled=$((disabled + 1)) ;; esac
+        done
+        printf '当前接口：%s 个启用 IPv6，%s 个禁用 IPv6。\n' "$enabled" "$disabled"
+        case "$default_mode" in
+            0) printf '%s\n' '新建接口默认启用 IPv6。' ;;
+            1) printf '%s\n' '新建接口默认禁用 IPv6。' ;;
+        esac
+    else
+        printf '%s\n' '当前系统没有可用的 IPv6 内核设置。'
+    fi
+    case $(ipv6_saved_mode) in
+        0) printf '%s\n' '开机设置：启用 IPv6（Xrayctl）。' ;;
+        1) printf '%s\n' '开机设置：禁用 IPv6（Xrayctl）。' ;;
+        unset) printf '%s\n' '开机设置：由系统管理。' ;;
+        foreign) printf '开机设置：%s 已由其他方式配置。\n' "$IPV6_SYSCTL_CONFIG" ;;
+    esac
+}
+
+ipv6_command() {
+    local desired previous
+    case "${1:-}/$#" in
+        show/1) ipv6_show; return ;;
+        enable/2) desired=0 ;;
+        disable/2) desired=1 ;;
+        *) usage_error '用法：ipv6 show 或 ipv6 {enable|disable} --yes' ;;
+    esac
+    [[ $2 == --yes ]] || usage_error '请用 --yes 确认修改整台机器的 IPv6 设置'
+    require_root
+    need sysctl flock
+    [[ -f $IPV6_SYSCTL_DIR/all/disable_ipv6 && -f $IPV6_SYSCTL_DIR/default/disable_ipv6 ]] ||
+        die '内核 IPv6 设置不可用，请检查内核模块或启动参数'
+    [[ -d ${IPV6_SYSCTL_CONFIG%/*} ]] || die '缺少 sysctl.d 配置目录'
+    new_workdir
+    lock_manager
+    previous=$(ipv6_saved_mode) || return 1
+    [[ $previous != foreign ]] || die "拒绝覆盖现有配置：$IPV6_SYSCTL_CONFIG"
+
+    if [[ $previous != "$desired" ]]; then
+        ipv6_config "$desired" > "$WORK/ipv6.conf" || return 1
+        if ! atomic_copy "$WORK/ipv6.conf" "$IPV6_SYSCTL_CONFIG" 0644; then
+            ipv6_restore_config "$previous" "$desired" || print_error '无法恢复原开机设置，请检查 sysctl.d'
+            die '无法保存 IPv6 开机设置'
+        fi
+    fi
+    # Writing all updates the default and every current interface in one kernel operation.
+    if ! sysctl -q -w "net.ipv6.conf.all.disable_ipv6=$desired"; then
+        if [[ $previous != "$desired" ]]; then
+            ipv6_restore_config "$previous" "$desired" || print_error '无法恢复原开机设置，请检查 sysctl.d'
+        fi
+        die '无法应用 IPv6 设置，请检查当前环境的内核写入权限'
+    fi
+    ipv6_show
+}
+
+ipv6_restore_config() {
+    local previous=$1 expected=$2 current
+    current=$(ipv6_saved_mode) || return 1
+    if [[ $current == "$previous" ]]; then return 0; fi
+    [[ $current == "$expected" ]] || return 1
+    if [[ $previous == unset ]]; then
+        rm -- "$IPV6_SYSCTL_CONFIG" && sync -- "${IPV6_SYSCTL_CONFIG%/*}"
+    else
+        ipv6_config "$previous" > "$WORK/ipv6.previous" &&
+            atomic_copy "$WORK/ipv6.previous" "$IPV6_SYSCTL_CONFIG" 0644
     fi
 }
 
@@ -2704,7 +2793,7 @@ wizard_probe_config() {
           else {servers: [$server + {users: [{user: $user.user, pass: $user.pass}]}]} end) as $settings
         | ($node.streamSettings // {})
         | if .security == "tls" and $host == "" then error("请先填写 TLS 节点的连接域名") else . end
-        | {log: {loglevel: "error"},
+        | {log: {loglevel: "info"},
            inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks",
                        settings: {auth: "password", accounts: [{user: "probe", pass: $password}]}}],
            outbounds: [{protocol: $protocol, settings: $settings, streamSettings: probe_stream($host; $public)}]}
@@ -2712,9 +2801,99 @@ wizard_probe_config() {
         --rawfile password "$password" --rawfile public "$reality_public" "$STATE"
 }
 
+wizard_probe_client_detail() {
+    # Report known reasons without printing log lines containing connection URLs or credentials.
+    LC_ALL=C awk '
+        /x509: certificate signed by unknown authority/ { untrusted = 1 }
+        /x509: certificate (has expired|is not yet valid)/ { expired = 1 }
+        /x509: certificate is valid for|x509: cannot validate certificate for|x509: certificate relies on legacy Common Name/ { name = 1 }
+        /x509: |tls: failed to verify certificate/ { certificate = 1 }
+        /remote error: tls:|tls: handshake failure|tls: first record does not look like a TLS handshake/ { handshake = 1 }
+        match($0, /transport\/internet\/splithttp: unexpected status [1-5][0-9][0-9]/) { xhttp = substr($0, RSTART + RLENGTH - 3, 3) }
+        /connect: connection refused/ { refused = 1 }
+        /connect: network is unreachable|connect: no route to host/ { unreachable = 1 }
+        END {
+            if (untrusted) print "入站 TLS 证书颁发机构不受信任，请检查完整证书链和系统 CA。"
+            else if (expired) print "入站 TLS 证书已过期或尚未生效，请检查证书和本机时间。"
+            else if (name) print "入站 TLS 证书与节点连接域名不匹配，请核对证书覆盖的域名。"
+            else if (certificate) print "入站 TLS 证书校验失败，请检查证书链和节点的连接域名。"
+            else if (handshake) print "临时 Xray 客户端连接入站时 TLS 握手失败。"
+            else if (xhttp) printf "XHTTP 入站返回 HTTP %s，请核对节点的 Host 和传输路径。\n", xhttp
+            else if (refused) print "临时 Xray 客户端连接入站时被拒绝，请核对节点监听地址和端口。"
+            else if (unreachable) print "临时 Xray 客户端无法到达节点的入站地址。"
+        }
+    ' "$WORK/wizard-client.log"
+}
+
+wizard_probe_request_error() {
+    local status=$1 detail=$2 message socks_reply
+    case "$status" in
+        1|2|4) message='curl 无法运行本次测试，请检查 curl 的版本和功能。' ;;
+        3) message='测试地址格式无效。' ;;
+        6) message='无法解析测试地址的域名。' ;;
+        7) message='无法建立连接，请检查临时测试代理和转发链路。' ;;
+        28) message='请求超时，请检查落地链路和测试地址是否可达。' ;;
+        35) message='与测试站点的 TLS 握手失败。' ;;
+        51|60) message='测试站点的 TLS 证书校验失败。' ;;
+        52) message='连接关闭前未收到 HTTP 响应。' ;;
+        55|56) message='发送或接收数据时连接中断。' ;;
+        77) message='curl 无法读取 CA 证书文件。' ;;
+        97)
+            message='SOCKS5 代理握手或到测试站点的连接失败。'
+            if [[ $(<"$WORK/wizard-curl.log") =~ cannot\ complete\ SOCKS5\ connection.*\(([1-8])\) ]]; then
+                socks_reply=${BASH_REMATCH[1]}
+                message+=" SOCKS5 应答码 $socks_reply。"
+            fi
+            ;;
+        *) message='未能完成测试请求。' ;;
+    esac
+    print_error "测试请求失败（curl 退出码 $status）。$message"
+    if [[ -n $detail ]]; then print_error "$detail"; fi
+}
+
+wizard_probe_http_request() {
+    local url=$1 proxy_port=$2 connect_timeout=$3 max_time=$4
+    shift 4
+    LC_ALL=C curl --disable --config "$WORK/wizard-curl.conf" --silent --show-error --noproxy '' \
+        --proxy "socks5h://127.0.0.1:$proxy_port" \
+        --proto '=http,https' --globoff --disallow-username-in-url \
+        --connect-timeout "$connect_timeout" --max-time "$max_time" \
+        --output /dev/null --write-out '%{http_code}' "$@" -- "$url"
+}
+
+wizard_probe_timeout_comparison() {
+    local url=$1 proxy_port=$2 host addresses ipv4 result status
+    host=${url#*://}
+    host=${host%%[/?#]*}
+    host=${host%%:*}
+    deployment_domain_valid "${host%.}" || return 0
+    command -v timeout >/dev/null && command -v getent >/dev/null || return 0
+    if ! addresses=$(LC_ALL=C timeout -k 1 3 getent -- ahostsv4 "$host" 2>/dev/null) ||
+       ! read -r ipv4 _ <<< "$addresses" || ! ipv4_valid "$ipv4"; then
+        print_error '本机未取得测试域名的 IPv4 地址，无法进行对照。'
+        return 0
+    fi
+
+    # Keep the request hostname and certificate verification while sending the resolved IP through SOCKS5.
+    if result=$(wizard_probe_http_request "$url" "$proxy_port" 4 6 --connect-to "::$ipv4:" 2>/dev/null); then
+        if [[ $result =~ ^[1-5][0-9]{2}$ ]]; then
+            printf 'IPv4 对照成功（HTTP %s）。同一站点经本机解析得到的 IPv4 可达。请核对落地链路的 DNS 返回地址和 IPv6 出网。\n' "$result" >&2
+        else
+            print_error 'IPv4 对照未收到有效的 HTTP 状态码。'
+        fi
+    else
+        status=$?
+        if [[ $status == 28 && $result =~ ^[1-5][0-9]{2}$ ]]; then
+            print_error "IPv4 对照收到 HTTP $result，但响应读取超时。"
+        else
+            print_error "IPv4 对照也失败（curl 退出码 $status）。请核对落地链路和目标 IPv4 的连通性。"
+        fi
+    fi
+}
+
 wizard_connection_probe() (
     local tag=${1:-} url=${2:-https://example.com/} directory client_pid= address port attempt result listeners
-    local password
+    local password status detail
     (( $# >= 1 && $# <= 2 )) || usage_error '用法：wizard probe TAG [HTTP_URL]'
     require_tag "$tag"
     [[ $url =~ ^https?://[^/@?#[:space:]]+([/?#].*)?$ && ! $url =~ [[:space:][:cntrl:]] ]] ||
@@ -2726,7 +2905,16 @@ wizard_connection_probe() (
     address=$(node_jq 'node($tag).listen // "0.0.0.0"' -r --arg tag "$tag" "$STATE") || return 1
     case "$address" in
         0.0.0.0) address=127.0.0.1 ;;
-        ::) address=::1 ;;
+        ::)
+            if [[ -r $IPV6_SYSCTL_DIR/lo/disable_ipv6 && $(<"$IPV6_SYSCTL_DIR/lo/disable_ipv6") == 0 ]]; then
+                address=::1
+            elif node_jq 'node($tag).streamSettings.sockopt | (.v6only // .V6Only) == true' \
+                --arg tag "$tag" "$STATE" >/dev/null; then
+                die '此节点只监听 IPv6，本机回环接口的 IPv6 不可用'
+            else
+                address=127.0.0.1
+            fi
+            ;;
     esac
     require_ip "$address"
     directory=$(mktemp -d /tmp/xrayctl-probe.XXXXXXXX) || die '无法创建测试目录'
@@ -2756,11 +2944,19 @@ wizard_connection_probe() (
         sleep 0.1
     done
     [[ -n $listeners ]] || die '测试客户端启动超时'
-    result=$(curl --disable --config "$WORK/wizard-curl.conf" --silent --show-error --noproxy '' \
-        --proxy "socks5h://127.0.0.1:$port" \
-        --proto '=http,https' --globoff --disallow-username-in-url --connect-timeout 5 --max-time 15 \
-        --output /dev/null --write-out '%{http_code}' -- "$url" 2> "$WORK/wizard-curl.log") &&
-        [[ $result =~ ^[1-5][0-9]{2}$ ]] || die '测试请求失败，请检查节点证书、路由、落地机连接和测试地址'
+    if result=$(wizard_probe_http_request "$url" "$port" 5 15 2> "$WORK/wizard-curl.log"); then
+        [[ $result =~ ^[1-5][0-9]{2}$ ]] || die '测试请求没有收到有效的 HTTP 状态码'
+    else
+        status=$?
+        detail=$(wizard_probe_client_detail) || detail=
+        wizard_probe_request_error "$status" "$detail"
+        if [[ $status == 28 && $result =~ ^[1-5][0-9]{2}$ ]]; then
+            print_error "测试站点已返回 HTTP $result，但响应读取超时。"
+        elif [[ $status == 28 && -z $detail && ( -z $result || $result == 000 ) ]]; then
+            wizard_probe_timeout_comparison "$url" "$port"
+        fi
+        return 1
+    fi
     printf '联通正常。节点 %s 通过本机入站访问测试地址，HTTP %s。\n' "$tag" "$result"
 )
 
@@ -3399,7 +3595,7 @@ show_help() {
   内核部署     install update uninstall
   角色与向导   init wizard
   节点与用户   add list info edit delete enable disable user url qr
-  配置与网络   outbound route dns config cert firewall wireguard
+  配置与网络   outbound route dns config cert firewall wireguard ipv6
   服务与日志   start stop restart status test log
   备份与恢复   backup backups restore rollback
   诊断与工具   doctor version port uuid key core
@@ -3410,6 +3606,11 @@ show_help() {
 HELP
             ;;
         install) printf '用法：bash xrayctl.sh install --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
+        ipv6)
+            printf '%s\n' '用法：bash xrayctl.sh ipv6 show' \
+                '用法：bash xrayctl.sh ipv6 {enable|disable} --yes' \
+                '启用或禁用本机所有网络接口的 IPv6，即时生效并写入开机设置。禁用会中断本机的 IPv6 连接。'
+            ;;
         wizard)
             cat <<'HELP'
 用法：bash xrayctl.sh wizard host
@@ -3800,13 +4001,54 @@ menu_read_new_tag() {
     new_tag_value=$entered
 }
 
+# Compact picker rows keep both ends of long names and descriptions visible.
+menu_pick_fit() {
+    local line=${1//[[:cntrl:]]/?} columns=$2 width low high mid edge length probe=中
+    if (( ${#probe} != 1 )); then local -x LC_ALL=C.UTF-8; fi
+    if (( ${#line} * 2 <= columns )) || (( $(wc -L <<< "$line") <= columns )); then
+        printf '%s' "$line"
+        return
+    fi
+    if (( columns < 3 )); then printf '…'; return; fi
+    length=${#line}
+    low=0 high=$((length - 1))
+    while (( low < high )); do
+        mid=$(((low + high + 1) / 2))
+        edge=$((length - mid / 2))
+        width=$(wc -L <<< "${line:0:$(((mid + 1) / 2))}…${line:edge}")
+        if (( width <= columns )); then low=$mid; else high=$((mid - 1)); fi
+    done
+    edge=$((length - low / 2))
+    printf '%s…%s' "${line:0:$(((low + 1) / 2))}" "${line:edge}"
+}
+
+menu_pick_footer() {
+    local previous=$1 following=$2 create=$3 piece line= combined
+    local -a controls=('[0] 返回')
+    if [[ $previous == yes ]]; then controls+=('[p] 上一页'); fi
+    if [[ $following == yes ]]; then controls+=('[n] 下一页'); fi
+    if [[ -n $create ]]; then controls+=("[a] $create"); fi
+    for piece in "${controls[@]}"; do
+        piece=$(menu_pick_fit "$piece" "$((menu_columns - 2))")
+        combined=${line:+$line  }$piece
+        if [[ -n $line ]] && (( $(wc -L <<< "$combined") > menu_columns - 2 )); then
+            printf '  %s\n' "$line"
+            line=$piece
+        else
+            line=$combined
+        fi
+    done
+    printf '  %s\n' "$line"
+}
+
 # Providers receive an offset and a limit, and return key, label and optional detail as TSV.
 # The extra row tells the picker whether another page is available.
 menu_pick_page() {
     local -n picked_value=$1
     local title=$2 empty_message='没有可选择的项目。' guide= create= provider
-    local page_size=10 offset=0 rows status choice index name detail notice= terminal_rows terminal_cols reserved=7
-    local -a entries=() fullwidth=(０ １ ２ ３ ４ ５ ６ ７ ８ ９)
+    local page_size offset=0 rows status choice index name detail notice= terminal_rows terminal_cols
+    local menu_columns=80 reserved=5 path=${menu_path:-} previous following combined probe=中
+    local -a entries=() footer_lines guide_lines=() fullwidth=(０ １ ２ ３ ４ ５ ６ ７ ８ ９)
     shift 2
     while :; do
         case "$1" in
@@ -3818,12 +4060,20 @@ menu_pick_page() {
     done
     provider=$1
     shift
-    if read -r terminal_rows terminal_cols < <(stty size 2>/dev/null) &&
-       [[ $terminal_rows =~ ^[1-9][0-9]*$ && $terminal_cols =~ ^[1-9][0-9]*$ ]]; then
-        if [[ -n $guide ]]; then reserved=13; fi
-        page_size=$(( (terminal_rows - reserved) / (terminal_cols < 72 ? 3 : 2) ))
-        if (( page_size < 1 )); then page_size=1; elif (( page_size > 10 )); then page_size=10; fi
+    if (( ${#probe} != 1 )); then local -x LC_ALL=C.UTF-8; fi
+    read -r terminal_rows terminal_cols < <(stty size 2>/dev/null) || true
+    [[ $terminal_rows =~ ^[1-9][0-9]*$ ]] || terminal_rows=24
+    if [[ $terminal_cols =~ ^[1-9][0-9]*$ ]] && (( terminal_cols < menu_columns )); then
+        menu_columns=$terminal_cols
     fi
+    if (( terminal_rows < 15 )); then path=; fi
+    if [[ -n $path ]]; then reserved=$((reserved + 1)); fi
+    if [[ -n $guide && $terminal_rows -ge 30 ]]; then
+        mapfile -t guide_lines <<< "$guide"
+    fi
+    mapfile -t footer_lines < <(menu_pick_footer yes yes "$create")
+    page_size=$(((terminal_rows - reserved - ${#guide_lines[@]} - ${#footer_lines[@]}) / 2))
+    if (( page_size < 1 )); then page_size=1; elif (( page_size > 10 )); then page_size=10; fi
     while :; do
         rows=$("$provider" "$offset" "$((page_size + 1))" "$@") || {
             status=$?
@@ -3835,23 +4085,31 @@ menu_pick_page() {
             offset=$((offset - page_size))
             continue
         fi
-        menu_screen "$title"
-        if [[ -n $guide ]]; then
-            while IFS= read -r detail; do menu_text "$detail" 0 ''; done <<< "$guide"
+        menu_clear_screen
+        if [[ -n $path ]]; then
+            printf '%s%s%s\n' "${menu_muted:-}" "$(menu_pick_fit "$path" "$menu_columns")" "${menu_reset:-}"
         fi
-        printf '  第 %s 页\n\n' "$((offset / page_size + 1))"
-        if (( ${#entries[@]} == 0 )); then menu_text "$empty_message" 2 '  '; fi
+        printf '%s%s%s\n' "${menu_accent:-}" "$(menu_pick_fit "$title" "$menu_columns")" "${menu_reset:-}"
+        for detail in "${guide_lines[@]}"; do printf '%s\n' "$(menu_pick_fit "$detail" "$menu_columns")"; done
+        printf '  第 %s 页\n' "$((offset / page_size + 1))"
+        if (( ${#entries[@]} == 0 )); then printf '  %s\n' "$(menu_pick_fit "$empty_message" "$((menu_columns - 2))")"; fi
         for ((index=0; index<${#entries[@]} && index<page_size; index++)); do
             IFS=$'\t' read -r _ name detail <<< "${entries[index]}"
-            menu_item "$((index + 1))" "$name" "$detail"
+            combined="$name   $detail"
+            if [[ -n $detail ]] && (( $(wc -L <<< "$combined") <= menu_columns - 8 )); then
+                menu_item "$((index + 1))" "$combined"
+            else
+                name=$(menu_pick_fit "$name" "$((menu_columns - 8))")
+                detail=$(menu_pick_fit "$detail" "$((menu_columns - 8))")
+                menu_item "$((index + 1))" "$name" "$detail"
+            fi
         done
         menu_rule
-        printf '  [0] 返回'
-        if (( offset > 0 )); then printf '  [p] 上一页'; fi
-        if (( ${#entries[@]} > page_size )); then printf '  [n] 下一页'; fi
-        if [[ -n $create ]]; then printf '  [a] %s' "$create"; fi
-        printf '\n'
-        if [[ -n $notice ]]; then print_error "$notice"; notice=; fi
+        previous=no following=no
+        if (( offset > 0 )); then previous=yes; fi
+        if (( ${#entries[@]} > page_size )); then following=yes; fi
+        menu_pick_footer "$previous" "$following" "$create"
+        if [[ -n $notice ]]; then print_error "$(menu_pick_fit "$notice" "$((menu_columns - 6))")"; notice=; fi
         menu_read 'xrayctl>' choice || return 1
         for index in "${!fullwidth[@]}"; do choice=${choice//"${fullwidth[index]}"/$index}; done
         case "$choice" in
@@ -4257,10 +4515,10 @@ menu_execute() {
                 next_step='为这个对端选择 1 → 5 导出 xrayctl 配对链接，或选 1 → 6 导出标准 WireGuard 配置模板。'
             fi
             ;;
-        wireguard/link/*/4|wireguard/link/*/5) next_step='复制上面的 wireguard:// 配对链接，在线路机选 9 → 2，选好入站协议后粘贴。' ;;
+        wireguard/link/*/4|wireguard/link/*/5) next_step='此配对链接供对应线路机在 9 → 2 配置 WireGuard 上游时导入。' ;;
         wireguard/invite/*/3|wireguard/invite/*/4) next_step='在线路机从 9 → 2 导入待配对链接，再回落地机用 1 → 3 登记回传链接。' ;;
         url/*/*/3|url/--/*/4)
-            if [[ $title == '落地机连接链接' ]]; then next_step='复制上面的链接，在线路机从 9 → 2 导入。'; fi
+            if [[ $title == '落地机连接链接' ]]; then next_step='此链接供线路机在 9 → 2 配置落地上游时导入。'; fi
             ;;
         wireguard/relay-link//2) next_step='可在部署落地机时填入此线路机配对链接。' ;;
         wireguard/relay-link/*/3) next_step='在落地机用 1 → 3 登记此线路机回传链接。' ;;
@@ -4862,7 +5120,24 @@ menu_network() {
         'DNS|menu_dns' \
         '配置|menu_config' \
         '证书|menu_certs' \
-        '防火墙|menu_firewall'
+        '防火墙|menu_firewall' \
+        '本机 IPv6|menu_ipv6'
+}
+
+menu_ipv6() {
+    local guide='启用或禁用本机所有网络接口的 IPv6。设置即时生效，并在开机时应用。'
+    menu_page '本机 IPv6' '返回' --guide "$guide" \
+        '查看 IPv6 状态|ipv6 show' \
+        '启用本机 IPv6|menu_ipv6_change enable' \
+        '禁用本机 IPv6|menu_ipv6_change disable'
+}
+
+menu_ipv6_change() {
+    if [[ $1 == enable ]]; then
+        menu_wizard_change '启用本机所有网络接口的 IPv6，并保存开机设置。' ipv6 enable --yes
+    else
+        menu_wizard_change '禁用本机 IPv6 会中断所有 IPv6 连接，包括 IPv6 SSH。请通过 IPv4 或本机控制台操作。' ipv6 disable --yes
+    fi
 }
 
 menu_service() {
@@ -6525,6 +6800,7 @@ menu_wizard_settings() {
     if jq -e '.security == "tls"' <<< "$node" >/dev/null; then
         choices+=("配置 TLS 证书|menu_wizard_do cert $tag $role")
     fi
+    choices+=('本机 IPv6（影响整台机器）|menu_ipv6')
     menu_page "配置 $tag" '返回' --step --guide '选择要单独修改的项目。确认后才会应用。' "${choices[@]}" || [[ $? == 2 ]]
 }
 
@@ -6541,7 +6817,7 @@ menu_wizard_links() {
             fi
             ;;
         exit)
-            choices+=("重新导出落地机链接|menu_wizard_do exit-link $tag $role")
+            choices+=("导出落地机链接（供线路机导入）|menu_wizard_do exit-link $tag $role")
             if jq -e '.protocol == "wireguard"' <<< "$node" >/dev/null; then
                 choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"
                           "为新线路机导出待配对链接|menu_wizard_do invite $tag $role"
@@ -6680,22 +6956,28 @@ menu_wizard_node() {
             operation=restart next='重启服务并检查监听'
         elif [[ $role == exit && $pairing == waiting ]]; then
             operation=pair next='粘贴线路机回传链接'
-        elif [[ $role == exit ]] && wizard_probe_verified "$tag"; then
-            operation=exit-link next='查看落地机连接链接'
-        elif [[ $role != exit ]] && wizard_probe_verified "$tag"; then
-            operation=export next='导出客户端链接或参数'
+        elif wizard_probe_verified "$tag"; then
+            if [[ $role == exit ]]; then operation=exit-link next='导出落地机链接（供线路机导入）'
+            else operation=export next='查看客户端连接信息'; fi
         else
             operation=probe next='测试实际联通'
         fi
         guide=$(menu_wizard_progress "$role" "$tag" "$host_state" "$facts") || return 1
-        guide+=$'\n按 Enter 执行建议的下一步。'
-        choices=("下一步 · $next|menu_wizard_do $operation $tag $role"
+        if [[ $operation == @(export|exit-link) ]]; then
+            guide+=$'\n按 Enter 可查看连接信息。'
+        else
+            next="下一步 · $next"
+            guide+=$'\n按 Enter 执行建议的下一步。'
+        fi
+        choices=("$next|menu_wizard_do $operation $tag $role"
                  "修改节点参数或服务|menu_wizard_settings $role $tag"
                  "连接与路由|menu_wizard_links $role $tag"
                  "重新检查|menu_wizard_do check $tag $role")
         if [[ $role == exit ]]; then
             if [[ $protocol == wireguard && $operation != pair ]]; then choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"); fi
-            choices+=("重新导出落地机链接|menu_wizard_do exit-link $tag $role")
+            if [[ $operation != exit-link ]]; then
+                choices+=("导出落地机链接（供线路机导入）|menu_wizard_do exit-link $tag $role")
+            fi
             if [[ $protocol == wireguard ]]; then choices+=("限制 WireGuard UDP 来源|menu_wizard_do wg-firewall $tag $role")
             else choices+=("允许的线路机来源 IP 或 CIDR|menu_wizard_do source $tag $role"); fi
         fi
@@ -7016,6 +7298,10 @@ main() {
         doctor)
             require_no_arguments "$action" "$@"
             doctor
+            return
+            ;;
+        ipv6)
+            ipv6_command "$@"
             return
             ;;
         wizard)
