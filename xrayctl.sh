@@ -3428,10 +3428,11 @@ relay 创建入站和上游出站，只将该入站的流量发往上游。
 exit 提供证书名和域名时创建 Trojan TLS，默认 TCP 443。
      --socks-tls 使用 Xray 加密 SOCKS5 的 TCP 连接，默认 TCP 443，需要域名及线路机信任的匹配证书。
      普通 SOCKS5 模板默认 TCP 1080。账号密码和流量由已有 VPN 或加密隧道保护。
-     可先用 wireguard system 配对系统 VPN，再用隧道 IP 配置 --listen 和 --source。
-     上述 TCP 模板使用 --source 限制来源。可用 firewall apply 同时限制主机 TCP 连接。
+     普通 SOCKS5 的 --listen 填落地机自己的隧道 IP。--source 填线路机的隧道 IP 或 CIDR。
+     TLS 的 --domain 填线路机可访问的落地机域名。TCP 模板的 --source 填落地机实际看到的线路机来源 IP 或 CIDR。
+     可用 firewall apply 同时限制主机 TCP 连接。
      --wireguard 创建原生 WireGuard 入站，默认 0.0.0.0、UDP 51820。
-     --host 保存线路机可访问的落地机地址，供 wireguard invite TAG 使用。
+     --host 填落地机自己的 IP 或域名，须能从线路机访问，供 wireguard invite TAG 使用。
      可提前填入 wireguard relay-link 导出的未绑定链接或对端公钥，也可在部署后登记线路机回传链接。
 HELP
             ;;
@@ -3453,10 +3454,10 @@ HELP
 key 在本机生成或查看 xrayctl 线路机公钥。relay-link 可在安装 Xray 前导出线路机的未绑定配对链接。
 invite 导出落地机待配对链接，供线路机 init relay 导入。随后在线路机用 relay-link upstream 导出回传链接，
 在落地机用 peer add 登记。list 查看 WireGuard 入站和出站，每个对端使用独立的 IPv4 和 IPv6 隧道地址。
-HOST 为对端可访问的落地机 IPv4、IPv6 或域名。同一节点有多个对端时，导出须指定对端公钥。
+HOST 填落地机自己的 IPv4、IPv6 或域名，须能从线路机访问。同一节点有多个对端时，导出须指定对端公钥。
 link 导出的配对链接供 xrayctl 线路机使用。profile 导出标准 WireGuard 配置模板，私钥在对应客户端本机填写。
 system 由 Linux 创建可供 SOCKS5 监听的 WireGuard 接口，可在安装 Xray 前使用。线路机运行 key，
-落地机运行 listen 并提供线路机公钥与可访问的地址，线路机用 connect 导入生成的 wireguard-system:// 链接。
+落地机运行 listen，提供线路机公钥和落地机自己的 IP 或域名。线路机用 connect 导入生成的 wireguard-system:// 链接。
 HELP
             ;;
         add)
@@ -4660,6 +4661,17 @@ menu_exit_source_hint() {
     menu_text '单台线路机可直接填 IP。IPv4 的单地址是 /32，IPv6 是 /128。' 0 ''
 }
 
+menu_exit_address_hint() {
+    case "$1" in
+        tls) menu_text '填写线路机能访问的落地机域名，TLS 证书须匹配这个域名。' 0 '' ;;
+        socks) menu_text '填写这台落地机自己的隧道 IP，例如 10.50.0.2。' 0 '' ;;
+        *)
+            menu_text '填写这台落地机自己的 IP 或域名，线路机将通过这个地址连接。' 0 ''
+            menu_text '公网连接用落地机的公网 IP 或解析到它的域名。走私网可用落地机的私网 IP。' 0 ''
+            ;;
+    esac
+}
+
 menu_deploy_role() (
     local role=$1 protocol=$2 security=${3:-tls} preset=${4:-} title default_name selection name port listen source= domain= version=
     local target host result
@@ -4720,6 +4732,7 @@ menu_deploy_role() (
     fi
     if [[ $role == exit && $protocol == wireguard ]]; then
         listen=::
+        menu_exit_address_hint wireguard
         menu_read '线路机可访问的落地机 IP 或域名：' wireguard_host || return 1
         wireguard_host_valid "$wireguard_host" || die '请输入有效的落地机 IP 或域名'
         menu_read 'WireGuard UDP 端口 [51820]：' port || return 1
@@ -4737,6 +4750,7 @@ menu_deploy_role() (
                 socks_default=10.50.0.2
                 socks_listen_prompt="本机系统 VPN 的隧道 IP [$socks_default]："
             fi
+            menu_exit_address_hint socks
             menu_read "$socks_listen_prompt" listen || return 1
             listen=${listen:-$socks_default}
             [[ -n $listen ]] || return 0
@@ -4809,6 +4823,7 @@ menu_deploy_role() (
         fi
         menu_read 'TLS 监听端口 [443]：' port || return 1
         port=${port:-443}
+        if [[ $role == exit ]]; then menu_exit_address_hint tls; fi
         menu_read 'TLS 域名：' domain || return 1
         deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
         menu_screen 'TLS 证书'
@@ -5095,7 +5110,7 @@ menu_wireguard_firewall() {
 
 menu_wireguard() {
     local guide=$'落地机部署后，在线路机导入待配对链接，再回落地机用 3 登记回传链接。\n用 11 限制 WireGuard UDP 来源，或生成一键命令。'
-    local export_prompt='节点名 落地地址 [对端公钥]（用空格分隔，多对端时须填公钥）'
+    local export_prompt='节点名 落地机IP或域名 [对端公钥]（填落地机自己的地址，须能从线路机访问。空格分隔，多对端时填公钥）'
     menu_page 'WireGuard 管理' '返回' --guide "$guide" \
         '列出 WireGuard 节点与出站|wireguard list' \
         '列出落地节点的对端|wireguard peer list|节点名' \
@@ -5105,7 +5120,7 @@ menu_wireguard() {
         "导出标准 WireGuard 配置模板|wireguard profile|$export_prompt" \
         '生成或导出线路机未绑定配对链接|wireguard relay-link||yes' \
         '系统 WireGuard（供 SOCKS5 使用）|menu_system_wireguard' \
-        '导出落地机待配对链接|wireguard invite|节点名 [落地地址]' \
+        '导出落地机待配对链接|wireguard invite|节点名 [落地机IP或域名]（填落地机自己的地址，须能从线路机访问）' \
         '导出线路机回传链接|wireguard relay-link upstream' \
         '限制 WireGuard UDP 来源|menu_wireguard_firewall'
 }
@@ -5122,7 +5137,7 @@ menu_system_wireguard() {
     local guide=$'先在线路机取公钥，再在落地机填公钥并导出配对链接，最后回到线路机导入。\n确认两台主机通过隧道 IP 互通后，在落地机选 9 → 3 → 2 → 2 部署 SOCKS5。\n请放行所用 UDP 端口。若需限制来源，选 5 设置或生成一键命令。'
     menu_page '系统 WireGuard（供 SOCKS5 使用）' '返回' --guide "$guide" \
         '在线路机生成或查看公钥|wireguard system key||yes' \
-        '在落地机启动隧道并导出配对链接|wireguard system listen|线路机公钥 落地地址 [UDP 端口]（用空格分隔）|yes' \
+        '在落地机启动隧道并导出配对链接|wireguard system listen|线路机公钥 落地机IP或域名 [UDP 端口]（填落地机自己的地址，须能从线路机访问。空格分隔）|yes' \
         '在线路机导入配对链接|wireguard system connect|wireguard-system:// 配对链接|yes' \
         '查看系统 WireGuard 状态|wireguard system status' \
         '限制系统 WireGuard UDP 来源|menu_system_wireguard_firewall'
@@ -5604,10 +5619,14 @@ menu_wizard_change() {
 }
 
 menu_wizard_certificate() (
-    local tag=$1 current=$2 domain choice cert mode email= chain= key= answer packages
+    local tag=$1 current=$2 domain choice cert mode email= chain= key= answer packages domain_prompt=节点域名
     local -a needed=()
     menu_screen '配置 TLS 证书'
-    menu_read "节点域名${current:+ [$current]}（0 返回）：" domain || return 1
+    if [[ ${3:-} == exit ]]; then
+        menu_exit_address_hint tls
+        domain_prompt='落地机 TLS 域名'
+    fi
+    menu_read "$domain_prompt${current:+ [$current]}（0 返回）：" domain || return 1
     [[ $domain != 0 ]] || return 0
     domain=${domain:-$current}
     deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
@@ -5733,6 +5752,7 @@ menu_wizard_exit_link() {
     if [[ $protocol == wireguard ]]; then
         if ! wireguard_host_valid "$host"; then
             menu_screen '落地机连接链接'
+            menu_exit_address_hint wireguard
             menu_read '线路机可访问的落地机 IP 或域名（仅用于本次导出，留空返回）：' host || return 1
             [[ -n $host ]] || return 0
         fi
@@ -5797,6 +5817,7 @@ menu_wizard_exit_source() {
 
 menu_wizard_do() {
     local operation=$1 tag=$2 role=$3 node value answer host security protocol port user upstream suggested status
+    local address_prompt='客户端可访问的服务器 IP 或域名'
     local -a fields
     node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
     mapfile -t fields < <(jq -r '.host, .security, .protocol, (.port // ""), .user, .upstream, .suggested_upstream' <<< "$node")
@@ -5813,15 +5834,20 @@ menu_wizard_do() {
             fi
             ;;
         host)
-            if [[ $security == tls ]]; then menu_wizard_certificate "$tag" "$host"; return; fi
+            if [[ $security == tls ]]; then menu_wizard_certificate "$tag" "$host" "$role"; return; fi
             menu_screen '设置连接地址'
-            menu_read "客户端或线路机可访问的 IP 或域名${host:+ [当前 $host]}（留空返回）：" value || return 1
+            if [[ $role == exit ]]; then
+                menu_exit_address_hint "$protocol"
+                if [[ $protocol == socks ]]; then address_prompt='落地机自己的隧道 IP'
+                else address_prompt='线路机可访问的落地机 IP 或域名'; fi
+            fi
+            menu_read "$address_prompt${host:+ [当前 $host]}（留空返回）：" value || return 1
             if [[ -n $value ]]; then
                 menu_wizard_change "只更新节点 $tag 的对外地址为 $value，后续使用此地址导出链接。" \
                     wizard node "$tag" --host "$value"
             fi
             ;;
-        cert) menu_wizard_certificate "$tag" "$host" ;;
+        cert) menu_wizard_certificate "$tag" "$host" "$role" ;;
         enable) menu_wizard_change "启用节点 $tag。Xray 可能短暂重启。" enable "$tag" ;;
         start) menu_wizard_change '启动本机 Xray 服务，启用的节点将开始监听。' start ;;
         restart) menu_wizard_change '重启本机 Xray 服务，当前连接可能短暂中断。' restart ;;
