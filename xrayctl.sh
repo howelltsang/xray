@@ -1539,7 +1539,7 @@ def member_portion($protocol; $member; $credential; $vision):
   elif $protocol == "trojan" or $protocol == "shadowsocks" then {email: $member, password: $credential}
   elif $protocol == "socks" or $protocol == "http" then {user: $member, pass: $credential}
   else error("此协议仅支持 JSON 编辑") end;
-def advertised_uri($tag; $member; $reality_public):
+def advertised_uri($tag; $member; $reality_public; $mihomo):
   . as $state | node($tag) as $node
   | ($node | user_field) as $field
   | ($node.settings[$field] | user_index($member) // error("用户不存在")) as $index
@@ -1554,6 +1554,7 @@ def advertised_uri($tag; $member; $reality_public):
      then "[" + $host + "]" else $host end) as $endpoint
   | ($node.port | tostring) as $port
   | $node.protocol as $protocol
+  | if $mihomo and $protocol != "vless" then error("--mihomo 仅适用于 VLESS 节点") else . end
   | if $protocol == "vless" or $protocol == "trojan" then
       $node.streamSettings as $stream
       | ($stream.network // "raw") as $network
@@ -1579,8 +1580,12 @@ def advertised_uri($tag; $member; $reality_public):
           | .alpn = "h2"
         else . end
       | (to_entries | map((.key | @uri) + "=" + (.value | tostring | @uri)) | join("&")) as $query
+      | ($endpoint + ":" + $port | if $mihomo then
+          @base64 | sub("=+$"; "")
+          | if contains("/") then error("此服务器地址请使用标准分享链接") else . end
+        else . end) as $server
       | $protocol + "://" + (($user.id // $user.password // "") | @uri) + "@" +
-        $endpoint + ":" + $port + "?" + $query + "#" + (($tag + "-" + $member) | @uri)
+        $server + "?" + $query + "#" + (($tag + "-" + $member) | @uri)
     elif $protocol == "vmess" then
       $node.streamSettings as $stream
       | ($stream.method // $stream.network // "raw" | ascii_downcase) as $network
@@ -3337,13 +3342,19 @@ reality_client_key() {
 node_url() {
     local operation=$1
     shift
-    local filter='advertised_uri($tag; $member; $reality_public)' switches=
+    local filter='advertised_uri($tag; $member; $reality_public; $mihomo)' switches= usage="$operation TAG USER"
     local -a operands=()
     local -A options=()
     local -a reality_arg=(--arg reality_public '')
-    if [[ $operation == url ]]; then switches=--base64; fi
+    if [[ $operation == url ]]; then
+        switches='--base64 --mihomo'
+        usage+=' [--base64|--mihomo]'
+    fi
     parse_options '' "$switches" "$@"
-    [[ ${#operands[@]} == 2 ]] || die "用法：$operation TAG USER${switches:+ [$switches]}"
+    [[ ${#operands[@]} == 2 ]] || die "用法：$usage"
+    if [[ ${options[--base64]+set} && ${options[--mihomo]+set} ]]; then
+        usage_error '--base64 与 --mihomo 只能选一个'
+    fi
     local tag=${operands[0]} member=${operands[1]}
     require_tag "$tag"
     if node_jq 'any(.config.inbounds[]; .tag == $tag and .protocol == "vless" and .streamSettings.security == "reality")' \
@@ -3353,11 +3364,12 @@ node_url() {
     fi
     if [[ $operation == qr ]]; then
         need qrencode
-        node_jq "$filter" -rj --arg tag "$tag" --arg member "$member" "${reality_arg[@]}" "$STATE" |
+        node_jq "$filter" -rj --arg tag "$tag" --arg member "$member" --argjson mihomo false "${reality_arg[@]}" "$STATE" |
             qrencode -t ANSIUTF8
     else
         if [[ ${options[--base64]+set} ]]; then filter+=' | @base64'; fi
-        node_jq "$filter" -r --arg tag "$tag" --arg member "$member" "${reality_arg[@]}" "$STATE"
+        node_jq "$filter" -r --arg tag "$tag" --arg member "$member" --argjson mihomo "${options[--mihomo]-false}" \
+            "${reality_arg[@]}" "$STATE"
     fi
 }
 
@@ -3734,9 +3746,10 @@ HELP
         info) printf '用法：bash xrayctl.sh info TAG [--show-secret]\n' ;;
         delete|enable|disable) printf '用法：bash xrayctl.sh %s TAG\n' "$topic" ;;
         url)
-            printf '%s\n' '用法：bash xrayctl.sh url TAG USER [--base64]' \
-                '输出单条分享链接。VMess TLS 在 vmess:// 后附上 Base64 JSON，VLESS 使用标准 vless:// URI。' \
-                '--base64 将生成的整条链接再做一次 Base64 编码。'
+            printf '%s\n' '用法：bash xrayctl.sh url TAG USER [--base64|--mihomo]' \
+                '默认输出标准分享链接。' \
+                '--mihomo 用于 VLESS，保留 vless://，将服务器地址和端口做 Base64 编码。' \
+                '--base64 将整条标准分享链接编码为 Base64 文本。'
             ;;
         qr) printf '用法：bash xrayctl.sh qr TAG USER\n' ;;
         user)
@@ -4884,7 +4897,7 @@ menu_user_action() {
 }
 
 menu_node_action() {
-    local operation=$1 tag=${2:-} scope=all member
+    local operation=$1 tag=${2:-} scope=all member format
     if [[ $operation == @(url|qr) ]]; then scope=link; fi
     if [[ -z $tag ]]; then
         if menu_pick_page tag '选择节点' menu_node_rows "$scope"; then :; else [[ $? == 2 ]]; return; fi
@@ -4909,10 +4922,31 @@ menu_node_action() {
         delete) menu_wizard_change "删除节点 $tag。" delete "$tag" ;;
         url|qr)
             if menu_pick_user member "$tag" url; then :; else [[ $? == 2 ]]; return; fi
-            case "$operation" in
-                url) menu_execute '单条分享链接' url -- "$tag" "$member" ;;
-                qr) menu_execute '生成二维码' qr -- "$tag" "$member" ;;
-            esac
+            if [[ $operation == qr ]]; then
+                menu_execute '生成二维码' qr -- "$tag" "$member"
+                return
+            fi
+            local alternate='整条链接 Base64' detail='需客户端支持 Base64 导入' flag=--base64 protocol
+            protocol=$(node_jq 'node($tag).protocol' -r --arg tag "$tag" "$STATE") || return 1
+            if [[ $protocol == vless ]]; then
+                alternate='Mihomo 链接'
+                detail='保留 vless://，对地址和端口做 Base64 编码'
+                flag=--mihomo
+            fi
+            menu_screen '分享链接 · 选择格式'
+            menu_item 1 '标准分享链接'
+            menu_item 2 "$alternate" "$detail"
+            menu_rule
+            menu_item 0 '返回'
+            while menu_read '分享格式 [1]：' format; do
+                case "$format" in
+                    ''|1|１) menu_execute '单条分享链接' url -- "$tag" "$member"; return ;;
+                    2|２) menu_execute "$alternate" url "$flag" -- "$tag" "$member"; return ;;
+                    0|０) return 0 ;;
+                    *) print_error '请选择 1、2 或 0。' ;;
+                esac
+            done
+            return 1
             ;;
         *) menu_execute '节点配置结果' "$operation" "$tag" ;;
     esac
@@ -6225,7 +6259,7 @@ def wizard_facts($state):
       elif .host == "" and (.protocol | IN("wireguard","vless","vmess","trojan","shadowsocks","socks","http")) then "missing_host"
       elif .protocol == "wireguard" then if .pairing == "manual" then "manual" else "ready" end
       elif .user == "" then "unsupported"
-      elif (try ($state | advertised_uri($tag; $facts.user; $reality)) catch null) != null then "ready"
+      elif (try ($state | advertised_uri($tag; $facts.user; $reality; false)) catch null) != null then "ready"
       elif .protocol == "vmess" then "manual"
       else "unsupported" end)}
   | (.protocol, .listen, .transport, .security, .host, .upstream_protocol, .upstream_security, .source) |= wizard_display_text;

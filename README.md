@@ -49,7 +49,7 @@ sudo bash xrayctl.sh ipv6 enable --yes
 
 1. **选择协议。** 运行脚本，选 `9 → 1`「独立节点」。创建新节点时选择客户端协议，例如 `4`「Shadowsocks 2022」。
 2. **确认部署。** 填写监听端口和客户端可访问的服务器 IP 或域名，放行所选的 TCP 端口，再输入 `yes`。向导会按需安装依赖和 Xray 内核。
-3. **连接客户端。** 部署结果默认打开最后一页，显示连接链接或手动配置说明。按 `p` 可查看前面的日志。将链接导入支持所选协议的客户端。重新导出链接用 `2 → 8`，生成二维码用 `2 → 9`。两处均按序号选择节点，再选择该节点的用户。生成二维码需要 `qrencode`。
+3. **连接客户端。** 部署结果默认打开最后一页，显示连接链接或手动配置说明。按 `p` 可查看前面的日志。将链接导入支持所选协议的客户端。重新导出链接用 `2 → 8`，生成二维码用 `2 → 9`。两处均按序号选择节点和用户，分享链接时还可选格式。生成二维码需要 `qrencode`。
 
 已有独立节点可再次进入 `9 → 1`，打开进度页继续配置。
 
@@ -138,7 +138,11 @@ sudo bash xrayctl.sh wireguard peer add exit-node 'RELAY_LINK'
 
 TLS 向导选择「自动签发和续期」后，脚本按需安装 Certbot，签发证书并在续期后自动更新 Xray。请提前把域名指向本机，为 Certbot 预留公网 TCP 80。复用证书时先填连接域名，再从匹配该域名且可用的证书中按序号选取。主菜单 `5 → 4 → 1` 可按域名查询已导入证书，`5 → 4 → 2` 输入域名和证书文件路径即可自动命名导入。
 
-在 `2 → 8`「分享链接」按序号选择节点和用户即可复制单条链接，`2 → 9` 可生成同一条链接的二维码。也可从 `9 → 1` 或 `9 → 2` 的「连接与路由」选「分享链接」。命令行使用 `sudo bash xrayctl.sh url entry default`，把 `entry` 和 `default` 换成实际的节点名和用户名。生成二维码时将 `url` 换成 `qr`。
+在 `2 → 8`「分享链接」按序号选择节点和用户，再选格式。也可从 `9 → 1` 或 `9 → 2` 的「连接与路由」进入。标准分享链接是默认选项，`2 → 9` 的二维码也使用这一格式。
+
+VLESS 的第二个选项是「Mihomo 链接」。它保留 `vless://`、UUID、查询参数和备注，对 `@` 后的服务器地址和端口做 Base64 编码。Mihomo 从 v1.19.12 起支持解码这个字段，导入 VLESS XHTTP 链接需要 v1.19.23 或更新版本。使用 Mihomo 内核时，可将这一行链接保存到 `proxy-providers` 的本地文件。 [地址解码版本](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.12) [XHTTP 导入版本](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.23) [Mihomo 文件格式](https://wiki.metacubex.one/config/proxy-providers/content/)
+
+命令行使用 `sudo bash xrayctl.sh url entry default`，把 `entry` 和 `default` 换成实际的节点名和用户名。导出 Mihomo 链接时加 `--mihomo`，导出整条链接的 Base64 文本时加 `--base64`，生成标准链接的二维码时将 `url` 换成 `qr`。
 
 - VMess + TLS 的 RAW、WebSocket 和 gRPC 模板会输出 `vmess://` 加 Base64 编码的客户端 JSON。 [VMess 分享链接格式](https://github.com/2dust/v2rayN/wiki/Description-of-VMess-share-link)
 - VLESS 分享链接使用 `vless://UUID@主机:端口?参数#备注`。链接组件里的特殊字符使用百分号编码，例如 XHTTP 路径里的 `/` 会显示为 `%2F`。 [VLESS 分享链接格式](https://github.com/XTLS/Xray-core/discussions/716)
