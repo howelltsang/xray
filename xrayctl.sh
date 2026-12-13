@@ -3236,27 +3236,43 @@ node_outbound() {
             ' --arg tag "$1" --arg operation "$operation"
             ;;
         remove-upstream)
-            [[ $# == 0 ]] || die '用法：outbound remove-upstream'
+            [[ $# -le 1 ]] || die '用法：outbound remove-upstream [TAG]'
+            local tag=${1-upstream}
+            require_tag "$tag"
             change_state node_mutate '
-                (.config.outbounds | tag_index("upstream")) as $index
-                | if $index == 0 then error("请先将默认出站切换为其他出站") else . end
+                (.config.outbounds | tag_index($tag)) as $index
+                | if $tag != "upstream" and (any(.wizard_upstreams[]?; . == $tag) | not)
+                  then error("此出站未登记为落地机：" + $tag)
+                  elif $index == 0 then error("请先将默认出站切换为其他出站") else . end
                 | del(.config.outbounds[$index])
                 | if any(.config.outbounds[];
-                    .proxySettings.tag == "upstream" or .streamSettings.sockopt.dialerProxy == "upstream")
-                  then error("请先移除代理链对 upstream 的引用") else . end
+                    .proxySettings.tag == $tag or .streamSettings.sockopt.dialerProxy == $tag)
+                  then error("请先移除代理链对 " + $tag + " 的引用") else . end
                 | if any(.config.routing.balancers[]?;
-                    .fallbackTag == "upstream" or any(.selector[]?; . as $prefix | "upstream" | startswith($prefix)))
-                  then error("请先移除负载均衡对 upstream 的引用") else . end
+                    .fallbackTag == $tag or any(.selector[]?; . as $prefix | $tag | startswith($prefix)))
+                  then error("请先移除负载均衡对 " + $tag + " 的引用") else . end
                 | if (.config.routing.script // "") != ""
                   then error("当前由自定义路由脚本选择出站，请先在脚本中调整上游路由") else . end
-                | if any(.config.routing.rules[]?; .outboundTag == "upstream") and
+                | if any(.config.routing.rules[]?; .outboundTag == $tag) and
                     (any(.config.outbounds[]; .tag == "block" and .protocol == "blackhole") | not)
                   then error("请先配置 blackhole 类型的 block 出站") else . end
-                | (.config.routing.rules[]? | select(.outboundTag == "upstream") | .outboundTag) = "block"
-            '
+                | (.config.routing.rules[]? | select(.outboundTag == $tag) | .outboundTag) = "block"
+                | if (.wizard_upstreams | type) == "object"
+                  then .wizard_upstreams |= with_entries(select(.value != $tag)) else . end
+            ' --arg tag "$tag"
             ;;
         *) die '无效出站操作' ;;
     esac
+}
+
+node_route_mutate() {
+    local original=$1 expected=$2 current
+    shift 2
+    if [[ -n $expected ]]; then
+        current=$(sha256sum -- "$original") || return 1
+        [[ $current == "$expected" ]] || die '配置已变化，请重新选择路由规则'
+    fi
+    node_mutate "$original" "$@"
 }
 
 node_route() {
@@ -3298,7 +3314,7 @@ node_route() {
         *) die '无效路由操作' ;;
     esac
     [[ $index =~ ^[0-9]+$ && $destination =~ ^[0-9]+$ ]] || die '规则序号必须为正整数'
-    change_state node_mutate '
+    change_state node_route_mutate "${menu_route_fingerprint:-}" '
         .config.routing.rules //= []
         | .config.routing.rules |=
           (if $operation == "add" then . + [$rule[0]]
@@ -3498,7 +3514,7 @@ HELP
         outbound)
             printf '%s\n' '用法：bash xrayctl.sh outbound {add|edit} TAG {--json FILE|--type direct|--type block}' \
                 '用法：bash xrayctl.sh outbound {delete|default} TAG' '用法：bash xrayctl.sh outbound list [TAG]' \
-                '用法：bash xrayctl.sh outbound remove-upstream' '删除线路机的落地出站 upstream，并阻断原本发往该出站的流量。'
+                '用法：bash xrayctl.sh outbound remove-upstream [TAG]' '删除指定的落地出站，并阻断原本发往该出站的流量。省略 TAG 时使用 upstream。'
             ;;
         route)
             printf '%s\n' '用法：bash xrayctl.sh route {list|add --json FILE|edit INDEX --json FILE|delete INDEX|move INDEX TO}'
@@ -3758,6 +3774,103 @@ menu_confirm() {
     menu_read "$@"
 }
 
+IFS= read -r -d '' MENU_PICK_FILTER <<'JQ' || true
+def menu_rows($offset; $limit; rows):
+  limit($limit; foreach rows as $row (0; . + 1; select(. > $offset) | $row));
+def menu_next_tag($base):
+  . as $tags
+  | first(($base, (range(2; ($tags | length) + 2) | "\($base)-\(.)")) as $candidate
+    | select(($tags | index($candidate)) == null) | $candidate);
+JQ
+
+menu_read_new_tag() {
+    local -n new_tag_value=$1
+    local prompt=$2 collection=$3 suggested=$4 parent_tag=${5:-} entered
+    if [[ -e $STATE || -L $STATE ]]; then
+        suggested=$(node_jq "$MENU_PICK_FILTER"'
+            if $collection == "users" then node($tag) | user_field as $field | .settings[$field] | map(user_name)
+            else .config[$collection] | map(.tag) end
+            | menu_next_tag($base)
+        ' -r --arg tag "$parent_tag" --arg collection "$collection" --arg base "$suggested" "$STATE") || return 1
+    fi
+    menu_read "$prompt [$suggested]：" entered || return 1
+    [[ $entered != 0 ]] || return 2
+    entered=${entered:-$suggested}
+    (require_tag "$entered") || return 1
+    new_tag_value=$entered
+}
+
+# Providers receive an offset and a limit, and return key, label and optional detail as TSV.
+# The extra row tells the picker whether another page is available.
+menu_pick_page() {
+    local -n picked_value=$1
+    local title=$2 empty_message='没有可选择的项目。' guide= create= provider
+    local page_size=10 offset=0 rows status choice index name detail notice= terminal_rows terminal_cols reserved=7
+    local -a entries=() fullwidth=(０ １ ２ ３ ４ ５ ６ ７ ８ ９)
+    shift 2
+    while :; do
+        case "$1" in
+            --empty) empty_message=$2; shift 2 ;;
+            --guide) guide=$2; shift 2 ;;
+            --create) create=$2; shift 2 ;;
+            *) break ;;
+        esac
+    done
+    provider=$1
+    shift
+    if read -r terminal_rows terminal_cols < <(stty size 2>/dev/null) &&
+       [[ $terminal_rows =~ ^[1-9][0-9]*$ && $terminal_cols =~ ^[1-9][0-9]*$ ]]; then
+        if [[ -n $guide ]]; then reserved=13; fi
+        page_size=$(( (terminal_rows - reserved) / (terminal_cols < 72 ? 3 : 2) ))
+        if (( page_size < 1 )); then page_size=1; elif (( page_size > 10 )); then page_size=10; fi
+    fi
+    while :; do
+        rows=$("$provider" "$offset" "$((page_size + 1))" "$@") || {
+            status=$?
+            [[ $status == 4 && -z $rows ]] || return 1
+        }
+        entries=()
+        if [[ -n $rows ]]; then mapfile -t entries <<< "$rows"; fi
+        if (( ${#entries[@]} == 0 && offset > 0 )); then
+            offset=$((offset - page_size))
+            continue
+        fi
+        menu_screen "$title"
+        if [[ -n $guide ]]; then
+            while IFS= read -r detail; do menu_text "$detail" 0 ''; done <<< "$guide"
+        fi
+        printf '  第 %s 页\n\n' "$((offset / page_size + 1))"
+        if (( ${#entries[@]} == 0 )); then menu_text "$empty_message" 2 '  '; fi
+        for ((index=0; index<${#entries[@]} && index<page_size; index++)); do
+            IFS=$'\t' read -r _ name detail <<< "${entries[index]}"
+            menu_item "$((index + 1))" "$name" "$detail"
+        done
+        menu_rule
+        printf '  [0] 返回'
+        if (( offset > 0 )); then printf '  [p] 上一页'; fi
+        if (( ${#entries[@]} > page_size )); then printf '  [n] 下一页'; fi
+        if [[ -n $create ]]; then printf '  [a] %s' "$create"; fi
+        printf '\n'
+        if [[ -n $notice ]]; then print_error "$notice"; notice=; fi
+        menu_read 'xrayctl>' choice || return 1
+        for index in "${!fullwidth[@]}"; do choice=${choice//"${fullwidth[index]}"/$index}; done
+        case "$choice" in
+            ''|0|00|q|exit|quit) return 2 ;;
+            p|P) if (( offset > 0 )); then offset=$((offset - page_size)); continue; fi ;;
+            n|N) if (( ${#entries[@]} > page_size )); then offset=$((offset + page_size)); continue; fi ;;
+            a|A) if [[ -n $create ]]; then return 3; fi ;;
+            [1-9]|10)
+                index=$((10#$choice - 1))
+                if (( index < page_size && index < ${#entries[@]} )); then
+                    picked_value=${entries[index]%%$'\t'*}
+                    return 0
+                fi
+                ;;
+        esac
+        notice='请选择本页列出的操作。'
+    done
+}
+
 menu_tls_transport() {
     local protocol=$1 default_vision=$2 preset=${4:-} transport= path service_name answer
     local -n transport_options=$3
@@ -3813,7 +3926,7 @@ menu_add_protocol() {
     local protocol=$1 security=${2:-tls} preset=${3:-} name port address cert domain= host= answer target result
     local -a args transport_args=()
     menu_screen '节点设置'
-    menu_read '节点名：' name || return 1
+    if menu_read_new_tag name '节点名' inbounds node1; then :; else [[ $? == 2 ]]; return; fi
     menu_read '端口 [443]：' port || return 1
     menu_read '监听地址 [127.0.0.1]：' address || return 1
     address=${address:-127.0.0.1}
@@ -3843,8 +3956,14 @@ menu_add_protocol() {
                 [[ $result == 2 ]]
                 return
             }
-            menu_read '已导入的证书名：' cert || return 1
-            menu_read '域名：' domain || return 1
+            menu_read 'TLS 域名（留空返回）：' domain || return 1
+            [[ -n $domain ]] || return 0
+            deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
+            menu_pick_certificate cert "$domain" || {
+                result=$?
+                [[ $result == 2 ]]
+                return
+            }
             args+=("${transport_args[@]}" --cert "$cert" --domain "$domain")
             ;;
     esac
@@ -4140,7 +4259,7 @@ menu_execute() {
             ;;
         wireguard/link/*/4|wireguard/link/*/5) next_step='复制上面的 wireguard:// 配对链接，在线路机选 9 → 2，选好入站协议后粘贴。' ;;
         wireguard/invite/*/3|wireguard/invite/*/4) next_step='在线路机从 9 → 2 导入待配对链接，再回落地机用 1 → 3 登记回传链接。' ;;
-        url/*/*/3)
+        url/*/*/3|url/--/*/4)
             if [[ $title == '落地机连接链接' ]]; then next_step='复制上面的链接，在线路机从 9 → 2 导入。'; fi
             ;;
         wireguard/relay-link//2) next_step='可在部署落地机时填入此线路机配对链接。' ;;
@@ -4397,48 +4516,312 @@ menu_diagnostics() {
         '运行诊断|doctor'
 }
 
+menu_node_rows() {
+    local offset=$1 limit=$2 scope=$3
+    if [[ ! -e $STATE && ! -L $STATE ]]; then return 0; fi
+    node_jq "$MENU_PICK_FILTER"'
+        .disabled_nodes as $disabled
+        | menu_rows($offset; $limit;
+            .config.inbounds[]
+            | select(if $scope == "all" then true
+                     elif $scope == "link" then
+                        (.tag as $tag | ($disabled | index($tag)) == null) and
+                        (.protocol | IN("vless", "trojan", "shadowsocks", "socks", "http"))
+                     else true end)
+            | select($scope == "all" or (try (user_field | true) catch false)))
+        | .tag as $tag
+        | [$tag, "\($tag) · \(.protocol // "未知")",
+           "\(.listen // "0.0.0.0"):\(.port // "—") · \(if ($disabled | index($tag)) == null then "启用" else "禁用" end)"]
+        | map(gsub("[[:cntrl:]]"; "?")) | @tsv
+    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg scope "$scope" "$STATE"
+}
+
+menu_user_rows() {
+    local offset=$1 limit=$2 tag=$3 operation=$4
+    node_jq "$MENU_PICK_FILTER"'
+        (.disabled_users[$tag] // []) as $disabled
+        | node($tag) | user_field as $field
+        | menu_rows($offset; $limit;
+            .settings[$field][] | user_name | strings | select(length > 0 and index("\u0000") == null)
+            | . as $member | (($disabled | index($member)) == null) as $enabled
+            | select(if $operation == "enable" then ($enabled | not)
+                     elif ($operation | IN("disable", "url", "qr")) then $enabled else true end)
+            | [($member | @base64), ($member | gsub("[[:cntrl:]]"; "?")), (if $enabled then "启用" else "禁用" end)])
+        | @tsv
+    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg tag "$tag" --arg operation "$operation" "$STATE"
+}
+
+menu_pick_user() {
+    local -n picked_user=$1
+    local tag=$2 operation=$3 identity
+    menu_pick_page identity "选择用户 · $tag" --empty '此节点没有可用的用户。' menu_user_rows "$tag" "$operation" || return $?
+    picked_user=$(jq -nrj --arg value "$identity" '$value | @base64d' && printf '.') || return 1
+    picked_user=${picked_user%.}
+}
+
+menu_user_action() {
+    local operation=$1 tag=${2:-} encoded=${3:-} member display status
+    if [[ -z $tag ]]; then
+        if menu_pick_page tag '选择节点' menu_node_rows users; then :; else [[ $? == 2 ]]; return; fi
+    fi
+    if [[ $operation == add ]]; then
+        menu_screen "添加用户 · $tag"
+        if menu_read_new_tag member '新用户名' users default "$tag"; then :; else [[ $? == 2 ]]; return; fi
+        menu_execute '添加用户' user add "$tag" "$member"
+        return
+    fi
+    if [[ -z $encoded ]]; then
+        if menu_pick_page encoded "选择用户 · $tag" menu_user_rows "$tag" "$operation"; then :; else [[ $? == 2 ]]; return; fi
+    fi
+    member=$(jq -nrj --arg value "$encoded" '$value | @base64d' && printf '.') || return 1
+    member=${member%.}
+    display=$(jq -nr --arg value "$member" '$value | gsub("[[:cntrl:]]"; "?")') || return 1
+    case "$operation" in
+        list)
+            status=$(node_jq '
+                (.disabled_users[$tag] // []) as $disabled | node($tag) | user_field as $field
+                | if any(.settings[$field][]; user_name == $member) then
+                    if ($disabled | index($member)) == null then "启用" else "禁用" end
+                  else error("用户不存在") end
+            ' -r --arg tag "$tag" --arg member "$member" "$STATE") || return 1
+            menu_page "用户 · $tag / $display" '返回' --step --guide "状态：$status" \
+                "启用用户|menu_user_action enable $tag $encoded" \
+                "禁用用户|menu_user_action disable $tag $encoded" \
+                "删除用户|menu_user_action delete $tag $encoded" || [[ $? == 2 ]]
+            ;;
+        delete) menu_wizard_change "删除节点 $tag 的用户 $display。" user delete "$tag" "$member" ;;
+        *) menu_execute '用户配置结果' user "$operation" "$tag" "$member" ;;
+    esac
+}
+
+menu_node_action() {
+    local operation=$1 tag=${2:-} format=${3:-} scope=all member
+    if [[ $operation == @(url|qr) ]]; then scope=link; fi
+    if [[ -z $tag ]]; then
+        if menu_pick_page tag '选择节点' menu_node_rows "$scope"; then :; else [[ $? == 2 ]]; return; fi
+    fi
+    case "$operation" in
+        list)
+            menu_page "节点 · $tag" '返回' --step \
+                "查看节点|menu_node_action info $tag" \
+                "编辑节点|menu_node_action edit $tag" \
+                "启用节点|menu_node_action enable $tag" \
+                "禁用节点|menu_node_action disable $tag" \
+                "删除节点|menu_node_action delete $tag" \
+                "生成连接链接|menu_node_action url $tag" \
+                "生成二维码|menu_node_action qr $tag" || [[ $? == 2 ]]
+            ;;
+        info) menu_execute '查看节点' info "$tag" ;;
+        edit)
+            menu_page "编辑节点 · $tag" '返回' --step \
+                "修改连接地址|menu_node_edit_field host $tag" \
+                "替换节点配置|menu_node_edit_field json $tag" || [[ $? == 2 ]]
+            ;;
+        delete) menu_wizard_change "删除节点 $tag。" delete "$tag" ;;
+        url|qr)
+            if menu_pick_user member "$tag" "$operation"; then :; else [[ $? == 2 ]]; return; fi
+            if [[ $operation == qr ]]; then menu_execute '生成二维码' qr -- "$tag" "$member"; return; fi
+            if [[ -z $format ]]; then
+                menu_screen '连接链接格式'
+                menu_item 1 '标准连接链接'
+                menu_item 2 'Base64 文本（剪贴板导入）'
+                menu_item 0 '返回'
+                menu_read '格式 [1]：' format || return 1
+            fi
+            case "${format:-1}" in
+                1) menu_execute '生成连接链接' url -- "$tag" "$member" ;;
+                2) menu_execute '导出 Base64 文本' url --base64 -- "$tag" "$member" ;;
+                0) return 0 ;;
+                *) print_error '请选择列出的格式'; return 1 ;;
+            esac
+            ;;
+        *) menu_execute '节点配置结果' "$operation" "$tag" ;;
+    esac
+}
+
+menu_node_edit_field() {
+    local field=$1 tag=$2 value prompt
+    case "$field" in
+        host) prompt='客户端可访问的 IP 或域名' ;;
+        json) prompt='节点 JSON 文件路径' ;;
+    esac
+    menu_screen "编辑节点 · $tag"
+    IFS= menu_read "$prompt（留空取消）：" value || return 1
+    if [[ -n $value ]]; then menu_execute '编辑节点' edit "$tag" "--$field=$value"; fi
+}
+
+menu_node_import() {
+    local tag file
+    menu_screen '导入节点 JSON'
+    IFS= menu_read '节点 JSON 文件路径（留空取消）：' file || return 1
+    [[ -n $file ]] || return 0
+    if menu_read_new_tag tag '节点名' inbounds node1; then :; else [[ $? == 2 ]]; return; fi
+    menu_execute '导入节点 JSON' add "$tag" "--json=$file"
+}
+
 menu_nodes() {
     menu_page '节点' '返回' \
-        '列出节点|list' \
-        '导入节点 JSON|add|节点名 --json FILE' \
-        '查看节点|info|节点名' \
-        '编辑节点|edit|节点名与选项（--host HOST 或 --json FILE）' \
-        '启用节点|enable|节点名' \
-        '禁用节点|disable|节点名' \
-        '删除节点|delete|节点名|yes' \
-        '生成连接链接|url|节点名 用户名 [--base64]' \
-        '生成二维码|qr|节点名 用户名'
+        '列出节点|menu_node_action list' \
+        '导入节点 JSON|menu_node_import' \
+        '查看节点|menu_node_action info' \
+        '编辑节点|menu_node_action edit' \
+        '启用节点|menu_node_action enable' \
+        '禁用节点|menu_node_action disable' \
+        '删除节点|menu_node_action delete' \
+        '生成连接链接|menu_node_action url' \
+        '生成二维码|menu_node_action qr'
 }
 
 menu_users() {
     menu_page '用户' '返回' \
-        '列出用户|user list|节点名' \
-        '添加用户|user add|节点名 用户名' \
-        '启用用户|user enable|节点名 用户名' \
-        '禁用用户|user disable|节点名 用户名' \
-        '删除用户|user delete|节点名 用户名|yes'
+        '列出用户|menu_user_action list' \
+        '添加用户|menu_user_action add' \
+        '启用用户|menu_user_action enable' \
+        '禁用用户|menu_user_action disable' \
+        '删除用户|menu_user_action delete'
+}
+
+menu_outbound_rows() {
+    local offset=$1 limit=$2 role=${3:-all} preferred=${4:-}
+    [[ -r $STATE && ! -L $STATE ]] || return 0
+    node_jq "$MENU_PICK_FILTER"'
+        .config.outbounds as $outbounds
+        | [.wizard_upstreams[]?] as $landing_tags
+        | menu_rows($offset; $limit; range($outbounds | length) as $index
+          | $outbounds[$index] as $outbound | $outbound.tag as $tag
+          | select(if $role == "all" then true
+                   elif ($role | IN("landing","landing-edit")) then ($role == "landing-edit" or $outbound.protocol != "blackhole") and
+                       ($tag == "upstream" or ($landing_tags | index($tag)) != null)
+                   elif $role == "relay" then ($outbound.protocol | IN("freedom","blackhole","dns","loopback") | not)
+                   else $outbound.protocol == "freedom" end)
+          | [$tag, "\($tag) (\($outbound.protocol))",
+             (if $role == "landing-edit" and $outbound.protocol == "blackhole" then "等待导入上游"
+              elif $tag == $preferred then "建议出站" elif $index == 0 then "默认出站" else "" end)]) | @tsv
+    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg role "$role" --arg preferred "$preferred" "$STATE"
+}
+
+menu_configure_outbound() {
+    local operation=$1 title=$2 tag=$3
+    menu_page "$title · $tag" '返回' --step \
+        "直连|outbound $operation $tag --type direct" \
+        "阻断|outbound $operation $tag --type block" \
+        "导入 JSON|outbound $operation $tag --json|JSON 文件路径" || [[ $? == 2 ]]
+}
+
+menu_add_outbound() {
+    local tag
+    menu_screen '添加出站'
+    if menu_read_new_tag tag '出站名' outbounds outbound; then :; else [[ $? == 2 ]]; return; fi
+    menu_configure_outbound add '添加出站' "$tag"
+}
+
+menu_manage_outbound() {
+    local operation=$1 title=$2 role=${3:-all} selected_outbound input
+    if menu_pick_page selected_outbound "$title" --empty '没有可选出站。' menu_outbound_rows "$role"; then :
+    else [[ $? == 2 ]]; return; fi
+    case "$operation" in
+        list) menu_execute "$title" outbound list "$selected_outbound" ;;
+        edit) menu_configure_outbound edit "$title" "$selected_outbound" ;;
+        replace)
+            menu_screen "$title · $selected_outbound"
+            IFS= menu_read '落地出站 JSON 文件路径（留空返回）：' input || return 1
+            [[ -n $input ]] || return 0
+            menu_execute "$title" outbound edit "$selected_outbound" --json "$input"
+            ;;
+        delete) menu_wizard_change "删除出站 $selected_outbound。" outbound delete "$selected_outbound" ;;
+        default) menu_wizard_change "将 $selected_outbound 设为默认出站。" outbound default "$selected_outbound" ;;
+        remove-upstream)
+            menu_wizard_change "删除落地出站 $selected_outbound，并阻断原本发往该出站的流量。" \
+                outbound remove-upstream "$selected_outbound"
+            ;;
+    esac
 }
 
 menu_outbounds() {
     menu_page '出站与落地机' '返回' \
-        '列出落地机|outbound list upstream' \
-        '更换落地机|outbound edit upstream --json|落地出站 JSON 文件路径' \
-        '删除落地机并阻断相关流量|outbound remove-upstream||yes' \
+        '列出落地机|menu_manage_outbound list 列出落地机 landing' \
+        '更换落地机|menu_manage_outbound replace 更换落地机 landing-edit' \
+        '删除落地机并阻断相关流量|menu_manage_outbound remove-upstream 删除落地机 landing-edit' \
         '部署本机为落地机|menu_wizard_role exit' \
-        '列出出站|outbound list' \
-        '添加出站|outbound add|出站名与选项（--type direct、--type block 或 --json FILE）' \
-        '编辑出站|outbound edit|出站名与选项（--type direct、--type block 或 --json FILE）' \
-        '删除出站|outbound delete|出站名|yes' \
-        '设置默认出站|outbound default|出站名'
+        '列出出站|menu_manage_outbound list 列出出站' \
+        '添加出站|menu_add_outbound' \
+        '编辑出站|menu_manage_outbound edit 编辑出站' \
+        '删除出站|menu_manage_outbound delete 删除出站' \
+        '设置默认出站|menu_manage_outbound default 设置默认出站'
+}
+
+menu_route_rows() {
+    local offset=$1 limit=$2 excluded=${3:-0}
+    [[ -r $STATE && ! -L $STATE ]] || return 0
+    node_jq "$MENU_PICK_FILTER"'
+        (.config.routing.rules // []) as $rules
+        | menu_rows($offset; $limit; range($rules | length) as $index
+          | ($index + 1) as $number | select($number != $excluded)
+          | $rules[$index]
+          | (.outboundTag // (.balancerTag | strings | "负载均衡 " + .) // "其他目标") as $target
+          | [$number, "规则 \($number) · \($target)"]) | @tsv
+    ' -r --argjson offset "$offset" --argjson limit "$limit" --argjson excluded "$excluded" "$STATE"
+}
+
+menu_selected_route() (
+    local menu_route_fingerprint=$1
+    shift
+    [[ -n $menu_route_fingerprint ]] || die '配置已变化，请重新选择路由规则'
+    main route "$@"
+)
+
+menu_manage_route() {
+    local operation=$1 title=$2 selected_rule destination_rule file fingerprint= answer status=0
+    local -a args=()
+    if [[ $operation != list && -r $STATE && ! -L $STATE ]]; then
+        fingerprint=$(sha256sum -- "$STATE") || return 1
+    fi
+    if menu_pick_page selected_rule "$title" --empty '没有可选路由规则。' menu_route_rows; then :
+    else [[ $? == 2 ]]; return; fi
+    case "$operation" in
+        list)
+            if [[ -n ${menu_output:-} ]]; then
+                node_jq '(.config.routing.rules // [])[($index - 1)] | select(. != null) | redact' \
+                    --argjson index "$selected_rule" "$STATE" > "$menu_output" 2>&1 || status=$?
+                menu_show_result "路由规则 $selected_rule" "$status" route
+            else
+                node_jq '(.config.routing.rules // [])[($index - 1)] | select(. != null) | redact' \
+                    --argjson index "$selected_rule" "$STATE"
+            fi
+            return
+            ;;
+        edit)
+            menu_screen "$title · 规则 $selected_rule"
+            IFS= menu_read 'JSON 文件路径（留空返回）：' file || return 1
+            [[ -n $file ]] || return 0
+            args+=(--json "$file")
+            ;;
+        move)
+            if menu_pick_page destination_rule '选择目标位置的路由规则' --empty '没有其他可选路由规则。' \
+                menu_route_rows "$selected_rule"; then :
+            else [[ $? == 2 ]]; return; fi
+            args+=("$destination_rule")
+            ;;
+    esac
+    menu_screen "$title · 规则 $selected_rule"
+    if [[ $operation == move ]]; then printf '移动到规则 %s 的位置。\n' "$destination_rule"; fi
+    menu_confirm '应用此更改？[yes/N]：' answer || return 1
+    [[ $answer == yes ]] || return 0
+    if [[ -n ${menu_output:-} ]]; then
+        menu_selected_route "$fingerprint" "$operation" "$selected_rule" "${args[@]}" > "$menu_output" 2>&1 || status=$?
+        menu_show_result '路由配置结果' "$status" route
+    else
+        menu_selected_route "$fingerprint" "$operation" "$selected_rule" "${args[@]}"
+    fi
 }
 
 menu_routes() {
     menu_page '路由' '返回' \
-        '列出路由规则|route list' \
+        '列出路由规则|menu_manage_route list 列出路由规则' \
         '添加路由规则|route add --json|JSON 文件路径' \
-        '编辑路由规则|route edit|规则序号 --json FILE' \
-        '删除路由规则|route delete|规则序号|yes' \
-        '调整路由顺序|route move|规则序号 目标序号'
+        '编辑路由规则|menu_manage_route edit 编辑路由规则' \
+        '删除路由规则|menu_manage_route delete 删除路由规则' \
+        '调整路由顺序|menu_manage_route move 调整路由顺序'
 }
 
 menu_dns() {
@@ -4456,8 +4839,8 @@ menu_config() {
 
 menu_certs() {
     menu_page '证书' '返回' \
-        '列出证书|cert list' \
-        '导入证书|cert import|证书名 --chain FILE --key FILE' \
+        '列出证书|menu_find_certificates' \
+        '导入证书|menu_import_certificate' \
         '签发证书|cert issue|域名 --email EMAIL' \
         '检查 Certbot 续期并应用|cert renew' \
         '模拟 Certbot 续期|cert renew --dry-run' \
@@ -4492,6 +4875,38 @@ menu_service() {
         '验证运行配置|test'
 }
 
+menu_backup_rows() {
+    local offset=$1 limit=$2 file backup_id seen=0 count=0
+    for file in "$BACKUPS"/*.json; do
+        [[ -f $file && ! -L $file ]] || continue
+        backup_id=${file##*/}
+        backup_id=${backup_id%.json}
+        [[ $backup_id =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$ ]] || continue
+        seen=$((seen + 1))
+        if (( seen <= offset )); then continue; fi
+        printf '%s\t%s\n' "$backup_id" "$backup_id"
+        count=$((count + 1))
+        if (( count >= limit )); then break; fi
+    done
+}
+
+menu_manage_backup() {
+    local operation=$1 title=$2 selected_backup file counts answer
+    if menu_pick_page selected_backup "$title" --empty '没有配置备份。' menu_backup_rows; then :
+    else [[ $? == 2 ]]; return; fi
+    if [[ $operation == restore ]]; then
+        menu_wizard_change "从备份 $selected_backup 恢复配置。Xray 可能短暂重启。" restore "$selected_backup"
+        return
+    fi
+    file=$BACKUPS/$selected_backup.json
+    [[ -f $file && ! -L $file ]] || { print_error '备份不存在'; return 1; }
+    counts=$(jq -r '.config | "入站 \((.inbounds // []) | length)，出站 \((.outbounds // []) | length)，路由规则 \((.routing.rules // []) | length)"' \
+        -- "$file") || return 1
+    menu_screen "配置备份 · $selected_backup"
+    printf '%s\n' "$counts"
+    menu_read '按 Enter 返回：' answer
+}
+
 menu_maintenance() {
     local version_prompt='固定版本号（例如 vX.Y.Z，离线可追加 --archive ZIP --sha256 HEX）'
     menu_page '内核安装、更新与备份' '返回' \
@@ -4499,8 +4914,8 @@ menu_maintenance() {
         "更新 Xray 内核|update core --version|$version_prompt" \
         "更新 Geo 数据|update geo --version|$version_prompt" \
         '创建配置备份|backup' \
-        '列出备份|backups' \
-        '从指定备份恢复|restore|备份编号|yes' \
+        '列出备份|menu_manage_backup list 列出备份' \
+        '从指定备份恢复|menu_manage_backup restore 从指定备份恢复' \
         '回滚到最近备份|rollback||yes' \
         '卸载 Xray|uninstall --yes||yes'
 }
@@ -4603,9 +5018,102 @@ deployment_read_upstream() {
 }
 
 deployment_certificate_matches() {
-    local chain=$1 domain=$2
+    local chain=$1 domain=$2 match
     [[ -f $chain ]] && openssl x509 -in "$chain" -noout -checkend 0 >/dev/null &&
-        openssl x509 -in "$chain" -noout -checkhost "$domain" >/dev/null
+        match=$(LC_ALL=C openssl x509 -in "$chain" -noout -checkhost "$domain") &&
+        [[ $match == *' does match certificate' ]]
+}
+
+menu_certificate_rows() {
+    local offset=$1 limit=$2 domain=$3 purpose=${4:-use}
+    local chain directory alias metadata start expiry issuer serial key before after now field value cert_public key_public
+    need openssl
+    now=$(date +%s) || return 1
+    for chain in "$CONF_DIR"/certs/*/fullchain.pem; do
+        directory=${chain%/*}
+        alias=${directory##*/}
+        [[ $alias =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$ && -f $chain && -r $chain ]] || continue
+        key=$directory/privkey.pem
+        if [[ $purpose == use && ! ( -f $key && -r $key ) ]]; then continue; fi
+        metadata=$(LC_ALL=C openssl x509 -in "$chain" -noout -dates -issuer -serial -checkhost "$domain" 2>/dev/null) || continue
+        [[ $metadata == *' does match certificate' ]] || continue
+        start= expiry= issuer= serial=
+        while IFS='=' read -r field value; do
+            case "$field" in
+                notBefore) start=$value ;;
+                notAfter) expiry=$value ;;
+                issuer) issuer=${value//[[:cntrl:]]/ } ;;
+                serial) serial=$value ;;
+            esac
+        done <<<"$metadata"
+        if [[ $purpose == use ]]; then
+            before=$(LC_ALL=C date -d "$start" +%s 2>/dev/null) || continue
+            after=$(LC_ALL=C date -d "$expiry" +%s 2>/dev/null) || continue
+            (( before <= now && now < after )) || continue
+            cert_public=$(openssl x509 -in "$chain" -noout -pubkey 2>/dev/null) || continue
+            key_public=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) || continue
+            [[ $cert_public == "$key_public" ]] || continue
+        fi
+        if (( offset > 0 )); then
+            offset=$((offset - 1))
+            continue
+        fi
+        printf '%s\t%s · 到期 %s\t签发者 %s，序列号 %s\n' "$alias" "$domain" "$expiry" "$issuer" "$serial"
+        limit=$((limit - 1))
+        (( limit > 0 )) || break
+    done
+}
+
+menu_pick_certificate() {
+    menu_pick_page "$1" "查找 TLS 证书 · $2" --empty '没有可用的证书覆盖该域名。' menu_certificate_rows "$2"
+}
+
+menu_find_certificates() {
+    local domain cert result answer details line
+    menu_screen '按域名查找证书'
+    while menu_read 'TLS 域名（留空返回）：' domain; do
+        [[ -n $domain ]] || return 0
+        if deployment_domain_valid "$domain"; then break; fi
+        print_error '请输入完整的 TLS 域名'
+    done
+    deployment_domain_valid "${domain:-}" || return 1
+    menu_pick_page cert "查找 TLS 证书 · $domain" --empty '没有证书覆盖该域名。' menu_certificate_rows "$domain" inspect || {
+        result=$?
+        [[ $result == 2 ]]
+        return
+    }
+    menu_screen "证书 · $domain"
+    details=$(LC_ALL=C openssl x509 -in "$CONF_DIR/certs/$cert/fullchain.pem" -noout -dates -subject -issuer -serial) || return 1
+    menu_wizard_row 名称 "$cert"
+    while IFS= read -r line; do
+        menu_text "${line//[[:cntrl:]]/ }" 0 ''
+    done <<<"$details"
+    menu_read '按 Enter 返回：' answer
+}
+
+menu_import_certificate() {
+    local domain chain key answer cert_name= status=0 output=${menu_output:-/dev/stdout}
+    menu_screen '导入证书'
+    menu_read 'TLS 域名（留空返回）：' domain || return 1
+    [[ -n $domain ]] || return 0
+    if ! deployment_domain_valid "$domain"; then
+        print_error '请输入完整的 TLS 域名'
+        menu_read '按 Enter 返回：' answer
+        return
+    fi
+    IFS= menu_read '证书链文件路径（留空返回）：' chain || return 1
+    [[ -n $chain ]] || return 0
+    IFS= menu_read '私钥文件路径（留空返回）：' key || return 1
+    [[ -n $key ]] || return 0
+    menu_confirm "导入覆盖 $domain 的证书？[yes/N]：" answer || return 1
+    [[ $answer == yes ]] || return 0
+    (
+        require_root
+        need openssl
+        deployment_prepare_certificate import "$domain" '' "$chain" "$key" >/dev/null || return 1
+        printf '证书已保存，可按域名 %s 查找。\n' "$domain"
+    ) > "$output" 2>&1 || status=$?
+    if [[ -n ${menu_output:-} ]]; then menu_show_result '证书导入结果' "$status" cert; fi
 }
 
 deployment_prepare_certificate() {
@@ -4719,9 +5227,7 @@ menu_deploy_role() (
         version=${version:-v26.11.9}
         [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || die '请输入固定版本标签'
     fi
-    menu_read "节点名 [$default_name]：" name || return 1
-    name=${name:-$default_name}
-    require_tag "$name"
+    if menu_read_new_tag name '节点名' inbounds "$default_name"; then :; else [[ $? == 2 ]]; return; fi
 
     if [[ $role == relay ]]; then
         printf '%s\n' '粘贴落地机生成的连接链接。支持 SOCKS5 + TLS、Trojan + TLS、私网 SOCKS5 和 WireGuard。'
@@ -4861,10 +5367,11 @@ menu_deploy_role() (
                 ;;
             3)
                 cert_mode=reuse
-                menu_read '已导入证书的名称：' cert_name || return 1
-                require_tag "$cert_name"
-                [[ -f $CONF_DIR/certs/$cert_name/fullchain.pem && -f $CONF_DIR/certs/$cert_name/privkey.pem ]] ||
-                    die '找不到该名称的已导入证书'
+                menu_pick_certificate cert_name "$domain" || {
+                    result=$?
+                    [[ $result == 2 ]]
+                    return
+                }
                 ;;
             *) die '请选择 1、2 或 3' ;;
         esac
@@ -5032,7 +5539,7 @@ menu_deploy_protocol() {
     local -a extra=() options=()
     if [[ $protocol_step == yes ]]; then options+=(--step); fi
     if [[ ${3:-} == inspect ]]; then
-        extra+=("按名称检查已有节点|menu_wizard_choose_node $role")
+        extra+=("选择已有节点|menu_wizard_choose_node $role")
     fi
     case "$role" in
         standalone) title='独立节点 · 选择入站' ;;
@@ -5131,20 +5638,127 @@ menu_wireguard_firewall() {
         "移除来源限制|menu_wireguard_firewall_action remove $port"
 }
 
+menu_wireguard_target_rows() {
+    local offset=$1 limit=$2 direction=$3
+    [[ -r $STATE && ! -L $STATE ]] || return 0
+    node_jq "$MENU_PICK_FILTER"'
+        . as $state
+        | menu_rows($offset; $limit;
+          (select($direction != "outbound") | .config.inbounds[] | select(.protocol == "wireguard")
+           | .tag as $tag | ["inbound/\($tag)", "\($tag)（落地入站）",
+             "UDP \(.port)" + (if ($state.disabled_nodes | index($tag)) != null then " · 已停用" else "" end)]),
+          (select($direction != "inbound") | .config.outbounds[] | select(.protocol == "wireguard")
+           | ["outbound/\(.tag)", "\(.tag)（WireGuard 出站）",
+             ((.settings.peers[0].endpoint // "") | tostring | gsub("[[:cntrl:]]"; "?"))]))
+        | @tsv
+    ' -r --arg direction "$direction" --argjson offset "$offset" --argjson limit "$limit" "$STATE"
+}
+
+menu_wireguard_peer_rows() {
+    local offset=$1 limit=$2 tag=$3
+    [[ -r $STATE && ! -L $STATE ]] || return 0
+    wireguard_jq "$MENU_PICK_FILTER"'
+        wg_managed_node($tag).settings.peers | sort_by(wg_slot)
+        | menu_rows($offset; $limit; .[]
+          | [.publicKey, "隧道编号 \(wg_slot) · \(.publicKey)", (.allowedIPs | join("、"))])
+        | @tsv
+    ' -r --arg tag "$tag" --argjson offset "$offset" --argjson limit "$limit" "$STATE"
+}
+
+menu_wireguard_peer_action() {
+    local operation=$1 tag=$2 public_key=$3
+    if [[ $operation == remove ]]; then
+        menu_wizard_change "移除 $tag 的 WireGuard 对端 $public_key。Xray 可能短暂重启。" \
+            wireguard peer remove "$tag" "$public_key" --yes
+    else
+        menu_wireguard_export_selected "$operation" "$tag" "$public_key"
+    fi
+}
+
+menu_wireguard_export_selected() {
+    local operation=$1 tag=$2 public_key=${3:-} host saved_host title
+    local -a export_args
+    saved_host=$(node_jq '.advertise[$tag] // ""' -r --arg tag "$tag" "$STATE") || return 1
+    if ! wireguard_host_valid "$saved_host"; then saved_host=; fi
+    case "$operation" in
+        invite) title='落地机待配对链接' ;;
+        link) title='落地机已配对链接' ;;
+        profile) title='标准 WireGuard 配置模板' ;;
+    esac
+    menu_screen "$title"
+    menu_exit_address_hint wireguard
+    menu_read "线路机可访问的落地机 IP 或域名${saved_host:+ [$saved_host]}（0 返回）：" host || return 1
+    [[ $host != 0 ]] || return 0
+    host=${host:-$saved_host}
+    [[ -n $host ]] || return 0
+    export_args=("$tag" "$host")
+    if [[ -n $public_key ]]; then export_args+=("$public_key"); fi
+    menu_execute "$title" wireguard "$operation" "${export_args[@]}"
+}
+
+menu_wireguard_landing_action() {
+    local operation=$1 tag=${2:-} wg_landing_row wg_chosen_peer link status
+    if [[ -z $tag ]]; then
+        menu_pick_page wg_landing_row '选择 WireGuard 落地节点' --empty '没有 WireGuard 落地节点。' \
+            menu_wireguard_target_rows inbound || { status=$?; [[ $status == 2 ]]; return; }
+        tag=${wg_landing_row#*/}
+    fi
+    case "$operation" in
+        add)
+            menu_screen '登记线路机或添加对端'
+            IFS= menu_read '线路机回传链接或对端公钥（留空返回）：' link || return 1
+            [[ -n $link ]] || return 0
+            menu_execute '登记线路机或添加对端' wireguard peer add "$tag" "$link"
+            ;;
+        invite) menu_wireguard_export_selected invite "$tag" ;;
+        *)
+            menu_pick_page wg_chosen_peer "选择 WireGuard 对端 · $tag" --empty '此落地节点没有已登记的对端。' \
+                menu_wireguard_peer_rows "$tag" || { status=$?; [[ $status == 2 ]]; return; }
+            if [[ $operation == list ]]; then
+                menu_page "WireGuard 对端 · $wg_chosen_peer" '返回' --step \
+                    "导出配对链接|menu_wireguard_peer_action link $tag $wg_chosen_peer" \
+                    "导出标准 WireGuard 配置模板|menu_wireguard_peer_action profile $tag $wg_chosen_peer" \
+                    "移除该对端|menu_wireguard_peer_action remove $tag $wg_chosen_peer" || [[ $? == 2 ]]
+            else
+                menu_wireguard_peer_action "$operation" "$tag" "$wg_chosen_peer"
+            fi
+            ;;
+    esac
+}
+
+menu_wireguard_choose_target() {
+    local direction=$1 wg_target_row tag status
+    menu_pick_page wg_target_row '选择 WireGuard 节点与出站' --empty '没有匹配的 WireGuard 节点或出站。' \
+        menu_wireguard_target_rows "$direction" || { status=$?; [[ $status == 2 ]]; return; }
+    tag=${wg_target_row#*/}
+    if [[ $direction == outbound ]]; then
+        menu_execute '线路机回传链接' wireguard relay-link "$tag"
+    elif [[ $wg_target_row == inbound/* ]]; then
+        menu_page "WireGuard 落地机 · $tag" '返回' --step \
+            "查看节点参数|info $tag" \
+            "选择对端|menu_wireguard_landing_action list $tag" \
+            "登记线路机或添加对端|menu_wireguard_landing_action add $tag" \
+            "导出待配对链接|menu_wireguard_landing_action invite $tag" || [[ $? == 2 ]]
+    else
+        menu_page "WireGuard 出站 · $tag" '返回' --step \
+            "查看出站参数|outbound list $tag" \
+            "导出线路机回传链接|wireguard relay-link $tag" || [[ $? == 2 ]]
+    fi
+}
+
 menu_wireguard() {
     local guide=$'落地机部署后，在线路机导入待配对链接，再回落地机用 3 登记回传链接。\n用 11 限制 WireGuard UDP 来源，或生成一键命令。'
-    local export_prompt='节点名 落地机IP或域名 [对端公钥]（填落地机自己的地址，须能从线路机访问。空格分隔，多对端时填公钥）'
     menu_page 'WireGuard 管理' '返回' --guide "$guide" \
-        '列出 WireGuard 节点与出站|wireguard list' \
-        '列出落地节点的对端|wireguard peer list|节点名' \
-        '登记线路机或添加对端|wireguard peer add|节点名 回传链接或对端公钥' \
-        '移除对端|wireguard peer remove --yes|节点名 对端公钥|yes' \
-        "导出 xrayctl 配对链接|wireguard link|$export_prompt" \
-        "导出标准 WireGuard 配置模板|wireguard profile|$export_prompt" \
+        '列出 WireGuard 节点与出站|menu_wireguard_choose_target all' \
+        '列出落地节点的对端|menu_wireguard_landing_action list' \
+        '登记线路机或添加对端|menu_wireguard_landing_action add' \
+        '移除对端|menu_wireguard_landing_action remove' \
+        '导出 xrayctl 配对链接|menu_wireguard_landing_action link' \
+        '导出标准 WireGuard 配置模板|menu_wireguard_landing_action profile' \
         '生成或导出线路机未绑定配对链接|wireguard relay-link||yes' \
         '系统 WireGuard（供 SOCKS5 使用）|menu_system_wireguard' \
-        '导出落地机待配对链接|wireguard invite|节点名 [落地机IP或域名]（填落地机自己的地址，须能从线路机访问）' \
-        '导出线路机回传链接|wireguard relay-link upstream' \
+        '导出落地机待配对链接|menu_wireguard_landing_action invite' \
+        '导出线路机回传链接|menu_wireguard_choose_target outbound' \
         '限制 WireGuard UDP 来源|menu_wireguard_firewall'
 }
 
@@ -5642,7 +6256,7 @@ menu_wizard_change() {
 }
 
 menu_wizard_certificate() (
-    local tag=$1 current=$2 domain choice cert mode email= chain= key= answer packages domain_prompt=节点域名
+    local tag=$1 current=$2 domain choice cert result mode email= chain= key= answer packages domain_prompt=节点域名
     local -a needed=()
     menu_screen '配置 TLS 证书'
     if [[ ${3:-} == exit ]]; then
@@ -5660,9 +6274,12 @@ menu_wizard_certificate() (
     menu_read '证书 [1]：' choice || return 1
     case ${choice:-1} in
         1)
-            menu_read '已导入的证书名（留空返回）：' cert || return 1
-            [[ -n $cert ]] || return 0
-            menu_wizard_change "节点 $tag 将使用域名 $domain 与证书 $cert。应用时 Xray 可能短暂重启。" \
+            menu_pick_certificate cert "$domain" || {
+                result=$?
+                [[ $result == 2 ]]
+                return
+            }
+            menu_wizard_change "节点 $tag 将使用为域名 $domain 选中的证书。应用时 Xray 可能短暂重启。" \
                 wizard node "$tag" --host "$domain" --cert "$cert"
             return
             ;;
@@ -5716,29 +6333,12 @@ menu_wizard_upstream() (
 )
 
 menu_wizard_route() {
-    local tag=$1 role=$2 preferred=$3 targets target rows
-    menu_screen '设置节点路由'
-    targets=$("$BASH" "$SCRIPT_PATH" outbound list) || return 1
-    targets=$(jq -c --arg role "$role" '[.[] | select(if $role == "relay"
-        then (.protocol | IN("freedom","blackhole","dns","loopback") | not) else .protocol == "freedom" end)]' <<< "$targets") || return 1
-    if [[ $targets == '[]' ]]; then
-        printf '%s\n' '没有可选出站。线路机请先导入落地机链接。'
-        menu_read '按 Enter 返回：' rows
-        return
-    fi
-    rows=$(jq -r '.[] | "\(.tag)  \(.protocol)"' <<< "$targets") || return 1
-    printf '可用出站\n%s\n' "$rows"
-    menu_read "出站名${preferred:+ [$preferred]}（0 返回）：" target || return 1
-    [[ $target != 0 ]] || return 0
-    target=${target:-$preferred}
-    [[ -n $target ]] || return 0
-    if jq -e --arg tag "$target" 'any(.[]; .tag == $tag)' <<< "$targets" >/dev/null; then
-        menu_wizard_change "节点 $tag 将使用出站 $target。其他节点的路由保留，Xray 可能短暂重启。" \
-            wizard route "$tag" "$target"
-    else
-        print_error '请选择列出的出站'
-        menu_read '按 Enter 返回：' target
-    fi
+    local tag=$1 role=$2 preferred=$3 selected_outbound
+    if menu_pick_page selected_outbound "设置节点路由 · $tag" --empty '没有可选出站。线路机请先导入落地机链接。' \
+        menu_outbound_rows "$role" "$preferred"; then :
+    else [[ $? == 2 ]]; return; fi
+    menu_wizard_change "节点 $tag 将使用出站 $selected_outbound。Xray 可能短暂重启。" \
+        wizard route "$tag" "$selected_outbound"
 }
 
 menu_wizard_test_tools() {
@@ -5768,10 +6368,10 @@ menu_wizard_test_tools() {
 }
 
 menu_wizard_exit_link() {
-    local tag=$1 node=$2 mode=$3 protocol host user peers rows choice i
-    local -a fields keys
-    mapfile -t fields < <(jq -r '.protocol, .host, .user, .peers' <<< "$node")
-    protocol=${fields[0]} host=${fields[1]} user=${fields[2]} peers=${fields[3]}
+    local tag=$1 node=$2 mode=$3 protocol host user peers wg_chosen_peer status
+    local -a fields
+    mapfile -t fields < <(jq -r '.protocol, .host, .peers' <<< "$node")
+    protocol=${fields[0]} host=${fields[1]} peers=${fields[2]}
     if [[ $protocol == wireguard ]]; then
         if ! wireguard_host_valid "$host"; then
             menu_screen '落地机连接链接'
@@ -5784,38 +6384,18 @@ menu_wizard_exit_link() {
         elif (( peers == 1 )); then
             menu_execute '落地机已配对链接' wireguard link "$tag" "$host"
         else
-            rows=$("$BASH" "$SCRIPT_PATH" wireguard peer list "$tag") || return 1
-            mapfile -t keys < <(jq -r '.[].publicKey' <<< "$rows")
-            if (( ${#keys[@]} == 0 )); then
-                menu_execute '落地机待配对链接' wireguard invite "$tag" "$host"
-                return
-            fi
-            menu_screen '选择线路机'
-            for i in "${!keys[@]}"; do menu_item "$((i + 1))" "${keys[i]}"; done
-            menu_item 0 '返回'
-            while menu_read '线路机编号（留空返回）：' choice; do
-                [[ -n $choice && $choice != 0 ]] || return 0
-                if [[ $choice =~ ^[1-9][0-9]{0,2}$ ]] && (( choice <= ${#keys[@]} )); then
-                    menu_execute '落地机已配对链接' wireguard link "$tag" "$host" "${keys[choice-1]}"
-                    return
-                fi
-                print_error '请选择列出的线路机编号。'
-            done
-            return 1
+            menu_pick_page wg_chosen_peer '选择已登记的线路机' --empty '此落地节点没有已登记的对端。' \
+                menu_wireguard_peer_rows "$tag" || { status=$?; [[ $status == 2 ]]; return; }
+            menu_execute '落地机已配对链接' wireguard link "$tag" "$host" "$wg_chosen_peer"
         fi
     else
-        if [[ -z $user ]]; then
-            menu_screen '落地机连接链接'
-            print_error '此节点没有启用的用户，请先在主菜单 4「用户」中配置。'
-            menu_read '按 Enter 返回：' choice
-            return
-        fi
         if [[ -z $host ]]; then
             menu_wizard_do host "$tag" exit || return 1
             node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
             [[ -n $(jq -r .host <<< "$node") ]] || return 0
         fi
-        menu_execute '落地机连接链接' url "$tag" "$user"
+        if menu_pick_user user "$tag" url; then :; else [[ $? == 2 ]]; return; fi
+        menu_execute '落地机连接链接' url -- "$tag" "$user"
     fi
 }
 
@@ -5880,15 +6460,15 @@ menu_wizard_do() {
             if [[ $protocol == vmess ]]; then
                 menu_wizard_change "VMess 地址为 ${host:-待配置}。显示节点 $tag 的客户端凭据。" info "$tag" --show-secret
             elif [[ -n $user ]]; then
-                menu_execute '导出连接链接' url "$tag" "$user"
+                menu_node_action url "$tag" 1
             else
                 menu_execute '查看节点参数' info "$tag"
             fi
             ;;
-        export-base64) menu_execute 'Base64 文本 · v2rayN 剪贴板导入' url "$tag" "$user" --base64 ;;
+        export-base64) menu_node_action url "$tag" 2 ;;
         upstream) menu_wizard_upstream "$tag" "$upstream" ;;
         route) menu_wizard_route "$tag" "$role" "${suggested:-$upstream}" ;;
-        routes) menu_execute '核对路由规则' route list ;;
+        routes) menu_manage_route list '核对路由规则' ;;
         reply)
             if [[ -n $upstream ]]; then menu_execute '线路机回传链接' wireguard relay-link "$upstream"; fi
             ;;
@@ -6155,13 +6735,13 @@ menu_wizard_host_problem() {
         actions+=('查看现有 Xray 服务|menu_wizard_external_status')
     elif [[ $state == uninstalled ]]; then
         guide='发现保留的卸载配置。可先查看备份，迁移后再配置。'
-        actions+=('查看备份|backups')
+        actions+=('查看备份|menu_manage_backup list 查看备份')
     elif [[ $config == drift ]]; then
         guide='运行配置与 Xrayctl 的管理记录不一致。请核对外部修改，再从原修改入口处理。'
         actions+=('查看管理配置|config show' '校验当前运行配置|test')
     elif [[ $state == invalid ]]; then
         guide='管理记录损坏。请先检查备份和状态文件。'
-        actions+=('查看备份|backups')
+        actions+=('查看备份|menu_manage_backup list 查看备份')
     else
         guide='内核、运行配置或服务文件有缺失。请检查明细，再恢复缺失文件。'
         actions=('补齐缺失文件|menu_wizard_repair' "${actions[@]}" '显示检查明细|wizard host')
@@ -6206,11 +6786,27 @@ menu_wizard_repair() {
     menu_wizard_change '从已保存的配置和验证过的安装包补齐缺失文件。保留现有节点、证书和端口。' wizard repair "${args[@]}"
 }
 
+menu_wizard_node_rows() {
+    local offset=$1 limit=$2 role=$3 scope=$4
+    wireguard_jq "$MENU_PICK_FILTER$WIZARD_STATUS_FILTERS"'
+        def choices($state):
+            .config.inbounds[] | wizard_facts($state)
+            | select(if $role == "exit" then
+                     if $scope == "existing" then (.protocol | IN("wireguard", "socks")) or
+                        (.protocol == "trojan" and .security == "tls") else .role == "exit" end
+                     elif $role == "relay" or $scope == "existing" then .role != "exit"
+                     else .role == "standalone" or .role == "unknown" end);
+        . as $state
+        | menu_rows($offset; $limit;
+            (choices($state) | select(.role == $role)),
+            (choices($state) | select(.role != $role)))
+        | [.tag, "\(.tag) · \(.protocol)", (if .role == $role then .host else "可继续配置" end)] | @tsv
+    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg role "$role" --arg scope "$scope" "$STATE"
+}
+
 menu_wizard_choose_node() {
     local role=$1 tag facts
-    menu_screen '按名称选择节点'
-    menu_read '节点名（留空返回）：' tag || return 1
-    [[ -n $tag ]] || return 0
+    if menu_pick_page tag '选择已有节点' menu_wizard_node_rows "$role" existing; then :; else [[ $? == 2 ]]; return; fi
     facts=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
     if [[ $role == exit ]] && ! jq -e '.protocol == "wireguard" or .protocol == "socks" or (.protocol == "trojan" and .security == "tls")' <<< "$facts" >/dev/null; then
         print_error '落地机向导支持 WireGuard、Trojan + TLS 和 SOCKS5 节点。'
@@ -6247,8 +6843,8 @@ menu_wizard_install() (
 )
 
 menu_wizard_role() {
-    local role=$1 title summary state status config guide system nodes tag protocol label count i
-    local -a selected choices
+    local role=$1 title summary state status config guide system rows tag
+    local -a selected
     title=$(menu_wizard_role_name "$role")
     if [[ $EUID != 0 ]]; then
         print_error '请用 sudo 运行 Xrayctl，再进入配置向导。'
@@ -6293,34 +6889,31 @@ menu_wizard_role() {
                 return
                 ;;
         esac
-        nodes=$("$BASH" "$SCRIPT_PATH" wizard nodes) || return 1
-        mapfile -t selected < <(jq -r --arg role "$role" 'sort_by(.role != $role) | .[] | select(if $role == "relay" then .role != "exit"
-            elif $role == "standalone" then .role == "standalone" or .role == "unknown" else .role == "exit" end)
-            | [.tag, .protocol, .role] | @tsv' <<< "$nodes")
-        count=${#selected[@]}
-        case $count in
+        rows=$(menu_wizard_node_rows 0 2 "$role" matched) || { [[ $? == 4 ]] || return 1; }
+        selected=()
+        if [[ -n $rows ]]; then mapfile -t selected <<< "$rows"; fi
+        case ${#selected[@]} in
             0)
                 if menu_deploy_protocol "$role" "$guide" inspect yes; then continue; else status=$?; fi
                 [[ $status == 2 ]]
                 return
                 ;;
             1)
-                IFS=$'\t' read -r tag _ <<< "${selected[0]}"
+                tag=${selected[0]%%$'\t'*}
                 menu_wizard_node "$role" "$tag"
                 return
                 ;;
         esac
-        choices=()
-        for ((i=0; i<count && i<14; i++)); do
-            IFS=$'\t' read -r tag protocol label <<< "${selected[i]}"
-            (require_tag "$tag") >/dev/null 2>&1 || continue
-            if [[ $label == "$role" ]]; then label=; else label='，可继续配置'; fi
-            choices+=("$tag ($protocol$label)|menu_wizard_node $role $tag")
-        done
-        choices+=("按名称检查其他节点|menu_wizard_choose_node $role" "创建$title|menu_deploy_protocol $role")
-        if menu_page "$title · 选择节点" '返回' --step --guide "$guide" "${choices[@]}"; then continue; else status=$?; fi
-        [[ $status == 2 ]]
-        return
+        if menu_pick_page tag "$title · 选择节点" --guide "$guide" --create "创建$title" \
+            menu_wizard_node_rows "$role" matched; then
+            menu_wizard_node "$role" "$tag" || return 1
+        else
+            case $? in
+                2) return 0 ;;
+                3) menu_deploy_protocol "$role" '' inspect || return 1 ;;
+                *) return 1 ;;
+            esac
+        fi
     done
 }
 
