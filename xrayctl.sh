@@ -1581,6 +1581,36 @@ def advertised_uri($tag; $member; $reality_public):
       | (to_entries | map((.key | @uri) + "=" + (.value | tostring | @uri)) | join("&")) as $query
       | $protocol + "://" + (($user.id // $user.password // "") | @uri) + "@" +
         $endpoint + ":" + $port + "?" + $query + "#" + (($tag + "-" + $member) | @uri)
+    elif $protocol == "vmess" then
+      $node.streamSettings as $stream
+      | ($stream.method // $stream.network // "raw" | ascii_downcase) as $network
+      | ($host | ltrimstr("[") | rtrimstr("]")) as $address
+      | if ($stream.security // "none" | ascii_downcase) != "tls" or
+           ($network | IN("raw", "tcp", "ws", "websocket", "grpc") | not) or
+           ($stream.finalmask // {} | length > 0) or
+           ($port | test("^[0-9]{1,5}\\z") | not) or ($port | tonumber | . < 1 or . > 65535) or
+           ($user.id | type != "string" or (test("^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\\z") | not)) or
+           ($user.alterId // 0 | tostring) != "0"
+        then error("此 VMess 配置请手动填写客户端参数") else . end
+      | {v: "2", ps: ($tag + "-" + $member), add: $address, port: $port, id: $user.id,
+         aid: "0", scy: "auto", net: $network, type: "none", host: "", path: "", tls: "tls",
+         sni: (first($stream.tlsSettings.serverName | strings | select(length > 0)) // $address),
+         alpn: (($stream.tlsSettings.alpn // []) | join(","))}
+      | if ($network | IN("ws", "websocket")) then
+          ($stream.wsSettings // {}) as $ws
+          | ($ws.headers // {} | with_entries(.key |= ascii_downcase)) as $headers
+          | .net = "ws" | .path = ($ws.path // "/")
+          | .host = (first(($ws.host, $headers.host) | strings | select(length > 0)) // $endpoint)
+        elif $network == "grpc" then
+          .path = ($stream.grpcSettings.serviceName | if type == "string" and length > 0 then .
+                     else error("gRPC 缺少服务名，请手动填写客户端参数") end)
+          | .host = ($stream.grpcSettings.authority // "")
+          | .type = (if $stream.grpcSettings.multiMode then "multi" else "gun" end)
+          | if .alpn == "" then .alpn = "h2" else . end
+        elif (($stream.rawSettings // $stream.tcpSettings).header.type // "none") == "none" then
+          .net = "tcp"
+        else error("此 VMess TCP 伪装请手动填写客户端参数") end
+      | @json | @base64 | "vmess://" + .
     elif $protocol == "shadowsocks" then
       $node.settings.method as $method
       | if (($method == "2022-blake3-aes-128-gcm" or $method == "2022-blake3-aes-256-gcm") and
@@ -3705,8 +3735,8 @@ HELP
         delete|enable|disable) printf '用法：bash xrayctl.sh %s TAG\n' "$topic" ;;
         url)
             printf '%s\n' '用法：bash xrayctl.sh url TAG USER [--base64]' \
-                '默认输出单条分享链接，例如 vless://…。' \
-                '--base64 输出整条链接编码后的文本，供 v2rayN 等支持该格式的客户端从剪贴板导入。'
+                '输出单条分享链接。VMess TLS 在 vmess:// 后附上 Base64 JSON，VLESS 使用标准 vless:// URI。' \
+                '--base64 将生成的整条链接再做一次 Base64 编码。'
             ;;
         qr) printf '用法：bash xrayctl.sh qr TAG USER\n' ;;
         user)
@@ -4785,7 +4815,7 @@ menu_node_rows() {
             | select(if $scope == "all" then true
                      elif $scope == "link" then
                         (.tag as $tag | ($disabled | index($tag)) == null) and
-                        (.protocol | IN("vless", "trojan", "shadowsocks", "socks", "http"))
+                        (.protocol | IN("vless", "vmess", "trojan", "shadowsocks", "socks", "http"))
                      else true end)
             | select($scope == "all" or (try (user_field | true) catch false)))
         | .tag as $tag
@@ -4855,7 +4885,7 @@ menu_user_action() {
 
 menu_node_action() {
     local operation=$1 tag=${2:-} scope=all member
-    if [[ $operation == @(url|url-base64|qr) ]]; then scope=link; fi
+    if [[ $operation == @(url|qr) ]]; then scope=link; fi
     if [[ -z $tag ]]; then
         if menu_pick_page tag '选择节点' menu_node_rows "$scope"; then :; else [[ $? == 2 ]]; return; fi
     fi
@@ -4867,7 +4897,7 @@ menu_node_action() {
                 "启用节点|menu_node_action enable $tag" \
                 "禁用节点|menu_node_action disable $tag" \
                 "删除节点|menu_node_action delete $tag" \
-                "导出单条分享链接|menu_node_action url $tag" \
+                "分享链接|menu_node_action url $tag" \
                 "生成二维码|menu_node_action qr $tag" || [[ $? == 2 ]]
             ;;
         info) menu_execute '查看节点' info "$tag" ;;
@@ -4877,11 +4907,10 @@ menu_node_action() {
                 "替换节点配置|menu_node_edit_field json $tag" || [[ $? == 2 ]]
             ;;
         delete) menu_wizard_change "删除节点 $tag。" delete "$tag" ;;
-        url|url-base64|qr)
+        url|qr)
             if menu_pick_user member "$tag" url; then :; else [[ $? == 2 ]]; return; fi
             case "$operation" in
                 url) menu_execute '单条分享链接' url -- "$tag" "$member" ;;
-                url-base64) menu_execute 'v2rayN 剪贴板文本（整条链接 Base64）' url --base64 -- "$tag" "$member" ;;
                 qr) menu_execute '生成二维码' qr -- "$tag" "$member" ;;
             esac
             ;;
@@ -4918,9 +4947,8 @@ menu_nodes() {
         '启用节点|menu_node_action enable' \
         '禁用节点|menu_node_action disable' \
         '删除节点|menu_node_action delete' \
-        '导出单条分享链接|menu_node_action url' \
-        '生成二维码|menu_node_action qr' \
-        '导出 v2rayN 剪贴板文本（整条链接 Base64）|menu_node_action url-base64'
+        '分享链接|menu_node_action url' \
+        '生成二维码|menu_node_action qr'
 }
 
 menu_users() {
@@ -5415,16 +5443,16 @@ deployment_prepare_certificate() {
 
 menu_deployed_connection() {
     local name=$1 protocol=$2 host=$3 role=$4 link
-    if [[ $protocol == vmess ]]; then
-        printf 'VMess 客户端地址为 %s。用 bash xrayctl.sh info %s --show-secret 查看端口、UUID 和传输参数。\n' \
-            "$host" "$name"
-    elif link=$("$BASH" "$SCRIPT_PATH" url "$name" default); then
+    if link=$("$BASH" "$SCRIPT_PATH" url "$name" default); then
         if [[ $role == exit ]]; then
             printf '落地机连接链接。在线路机选 9 → 2，按提示粘贴。\n'
         else
-            printf '客户端连接链接。请导入应用并妥善保管凭据。\n'
+            printf '客户端分享链接。请导入应用并妥善保管凭据。\n'
         fi
         printf '%s\n' "$link"
+    elif [[ $protocol == vmess ]]; then
+        printf 'VMess 客户端地址为 %s。用 bash xrayctl.sh info %s --show-secret 查看端口、UUID 和传输参数。\n' \
+            "$host" "$name"
     else
         printf '如需设置连接地址，请在 2 → 4 使用 --host。可在 2 → 8 为用户 default 重新导出链接。\n' >&2
     fi
@@ -6196,9 +6224,9 @@ def wizard_facts($state):
   | . + {link: (if .enabled | not then "disabled"
       elif .host == "" and (.protocol | IN("wireguard","vless","vmess","trojan","shadowsocks","socks","http")) then "missing_host"
       elif .protocol == "wireguard" then if .pairing == "manual" then "manual" else "ready" end
-      elif .protocol == "vmess" and .user != "" then "manual"
       elif .user == "" then "unsupported"
       elif (try ($state | advertised_uri($tag; $facts.user; $reality)) catch null) != null then "ready"
+      elif .protocol == "vmess" then "manual"
       else "unsupported" end)}
   | (.protocol, .listen, .transport, .security, .host, .upstream_protocol, .upstream_security, .source) |= wizard_display_text;
 JQ
@@ -6687,13 +6715,13 @@ menu_wizard_exit_source() {
 }
 
 menu_wizard_do() {
-    local operation=$1 tag=$2 role=$3 node value answer host security protocol port user upstream suggested status
+    local operation=$1 tag=$2 role=$3 node value answer host security protocol port user upstream suggested status link
     local address_prompt='客户端可访问的服务器 IP 或域名'
     local -a fields
     node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
-    mapfile -t fields < <(jq -r '.host, .security, .protocol, (.port // ""), .user, .upstream, .suggested_upstream' <<< "$node")
+    mapfile -t fields < <(jq -r '.host, .security, .protocol, (.port // ""), .user, .upstream, .suggested_upstream, .link' <<< "$node")
     host=${fields[0]} security=${fields[1]} protocol=${fields[2]} port=${fields[3]}
-    user=${fields[4]} upstream=${fields[5]} suggested=${fields[6]}
+    user=${fields[4]} upstream=${fields[5]} suggested=${fields[6]} link=${fields[7]}
     case "$operation" in
         check) ;;
         port)
@@ -6725,7 +6753,7 @@ menu_wizard_do() {
         log) menu_execute '查看 Xray 日志' log ;;
         parameters) menu_execute '查看节点参数' info "$tag" ;;
         export)
-            if [[ $protocol == vmess ]]; then
+            if [[ $protocol == vmess && $link != ready ]]; then
                 menu_wizard_change "VMess 地址为 ${host:-待配置}。显示节点 $tag 的客户端凭据。" info "$tag" --show-secret
             elif [[ -n $user ]]; then
                 menu_node_action url "$tag"
@@ -6733,7 +6761,6 @@ menu_wizard_do() {
                 menu_execute '查看节点参数' info "$tag"
             fi
             ;;
-        export-base64) menu_node_action url-base64 "$tag" ;;
         upstream) menu_wizard_upstream "$tag" "$upstream" ;;
         route) menu_wizard_route "$tag" "$role" "${suggested:-$upstream}" ;;
         routes) menu_manage_route list '核对路由规则' ;;
@@ -6798,9 +6825,12 @@ menu_wizard_settings() {
 }
 
 menu_wizard_links() {
-    local role=$1 tag=$2 node
+    local role=$1 tag=$2 node share='分享链接'
     local -a choices=()
     node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
+    if [[ $role != exit ]] && ! jq -e '.link == "ready"' <<< "$node" >/dev/null; then
+        share='查看客户端连接信息'
+    fi
     case "$role" in
         relay)
             choices+=("导入或更换落地机链接|menu_wizard_do upstream $tag $role"
@@ -6821,16 +6851,12 @@ menu_wizard_links() {
             fi
             ;;
         standalone)
-            choices+=("导出客户端链接或参数|menu_wizard_do export $tag $role"
+            choices+=("$share|menu_wizard_do export $tag $role"
                       "设置直连出站|menu_wizard_do route $tag $role")
             ;;
     esac
-    if [[ $role == relay ]]; then choices+=("导出客户端链接或参数|menu_wizard_do export $tag $role"); fi
+    if [[ $role == relay ]]; then choices+=("$share|menu_wizard_do export $tag $role"); fi
     choices+=("测试实际联通|menu_wizard_do probe $tag $role")
-    if [[ $role != exit ]] && jq -e '.link == "ready" and .protocol == "vless" and
-        .transport == "xhttp" and .security == "tls"' <<< "$node" >/dev/null; then
-        choices+=("导出 v2rayN 剪贴板文本（整条链接 Base64）|menu_wizard_do export-base64 $tag $role")
-    fi
     menu_page "连接与路由 · $tag" '返回' --step "${choices[@]}" || [[ $? == 2 ]]
 }
 
@@ -6907,7 +6933,7 @@ menu_wizard_progress() {
 }
 
 menu_wizard_node() {
-    local role=$1 tag=$2 title host_state facts guide operation next status protocol security cert listener address_state route suggested enabled pairing service_state config
+    local role=$1 tag=$2 title host_state facts guide operation next status protocol security cert listener address_state route suggested enabled pairing service_state config link
     local -a fields choices
     title="$(menu_wizard_role_name "$role") · $tag"
     while :; do
@@ -6919,9 +6945,9 @@ menu_wizard_node() {
         fi
         facts=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
         mapfile -t fields < <(jq -r '.protocol, .security, .certificate, .listener, .host_status, .route, .route_kind,
-            .suggested_upstream, .enabled, .pairing' <<< "$facts")
+            .suggested_upstream, .enabled, .pairing, .link' <<< "$facts")
         protocol=${fields[0]} security=${fields[1]} cert=${fields[2]} listener=${fields[3]} address_state=${fields[4]}
-        route=${fields[5]}/${fields[6]} suggested=${fields[7]} enabled=${fields[8]} pairing=${fields[9]}
+        route=${fields[5]}/${fields[6]} suggested=${fields[7]} enabled=${fields[8]} pairing=${fields[9]} link=${fields[10]}
         service_state=$(jq -r .service <<< "$host_state") || return 1
         config=$(jq -r .config <<< "$host_state") || return 1
         if [[ $security == tls && $cert != ready && $cert != unchecked ]]; then
@@ -6951,6 +6977,7 @@ menu_wizard_node() {
             operation=pair next='粘贴线路机回传链接'
         elif wizard_probe_verified "$tag"; then
             if [[ $role == exit ]]; then operation=exit-link next='导出落地机链接（供线路机导入）'
+            elif [[ $link == ready ]]; then operation=export next='分享链接'
             else operation=export next='查看客户端连接信息'; fi
         else
             operation=probe next='测试实际联通'

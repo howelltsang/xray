@@ -132,15 +132,16 @@ sudo bash xrayctl.sh wireguard peer add exit-node 'RELAY_LINK'
 | `3` | VLESS REALITY + Vision | 目标 TLS 域名及客户端可访问的 IP 或域名。 | 链接、二维码 |
 | `4` | Shadowsocks 2022 | 客户端可访问的 IP 或域名，客户端须支持 Shadowsocks 2022。 | 链接、二维码 |
 | `5` | Trojan + TLS | TLS 域名和证书。WebSocket 填路径，gRPC 填服务名。 | 链接、二维码 |
-| `6` | VMess + TLS | TLS 域名和证书。WebSocket 填路径，gRPC 填服务名。 | 手动填写客户端参数 |
+| `6` | VMess + TLS | TLS 域名和证书。WebSocket 填路径，gRPC 填服务名。 | `vmess://` 分享链接、二维码 |
 | `7` | 本机 HTTP 代理 | 一键部署监听 `127.0.0.1`，默认端口 `8080`。 | 链接、二维码 |
 | `8` | VLESS + XHTTP + TLS | TLS 域名、证书和传输路径，客户端须支持 XHTTP。 | 单条分享链接、二维码 |
 
 TLS 向导选择「自动签发和续期」后，脚本按需安装 Certbot，签发证书并在续期后自动更新 Xray。请提前把域名指向本机，为 Certbot 预留公网 TCP 80。复用证书时先填连接域名，再从匹配该域名且可用的证书中按序号选取。主菜单 `5 → 4 → 1` 可按域名查询已导入证书，`5 → 4 → 2` 输入域名和证书文件路径即可自动命名导入。
 
-单条 VLESS 分享链接使用 `vless://UUID@主机:端口?参数#备注`。链接组件里的特殊字符使用百分号编码，例如传输路径里的 `/` 会显示为 `%2F`。在 `2 → 8` 选择节点和用户即可复制单条链接，`2 → 9` 的二维码也包含这条链接。 [VLESS 分享链接格式](https://github.com/XTLS/Xray-core/discussions/716)
+在 `2 → 8`「分享链接」按序号选择节点和用户即可复制单条链接，`2 → 9` 可生成同一条链接的二维码。也可从 `9 → 1` 或 `9 → 2` 的「连接与路由」选「分享链接」。命令行使用 `sudo bash xrayctl.sh url entry default`，把 `entry` 和 `default` 换成实际的节点名和用户名。生成二维码时将 `url` 换成 `qr`。
 
-使用 v2rayN 时，也可从 `2 → 10` 导出整条链接的 Base64 剪贴板文本。VLESS + XHTTP + TLS 节点也可从 `9 → 1` 或 `9 → 2` 的「连接与路由」进入。CLI 对应命令是 `sudo bash xrayctl.sh url entry default --base64`，把 `entry` 和 `default` 换成实际的节点名和用户名。 [v2rayN 剪贴板导入说明](https://github.com/2dust/v2rayN/wiki/Description-of-some-ui#从剪贴板导入分享链接-ctrlv)
+- VMess + TLS 的 RAW、WebSocket 和 gRPC 模板会输出 `vmess://` 加 Base64 编码的客户端 JSON。 [VMess 分享链接格式](https://github.com/2dust/v2rayN/wiki/Description-of-VMess-share-link)
+- VLESS 分享链接使用 `vless://UUID@主机:端口?参数#备注`。链接组件里的特殊字符使用百分号编码，例如 XHTTP 路径里的 `/` 会显示为 `%2F`。 [VLESS 分享链接格式](https://github.com/XTLS/Xray-core/discussions/716)
 
 ## 详细文档
 
