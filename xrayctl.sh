@@ -635,7 +635,7 @@ require_managed() {
         uninstalled) die '检测到保留的卸载状态，请先迁移配置' ;;
         pending) die "检测到中断事务，但缺少管理状态文件：$STATE" ;;
         external) die "检测到现有 Xray 文件或服务，但缺少本工具的管理状态：$STATE。请先确认原有部署方式。" ;;
-        fresh) die '当前主机尚未部署 Xray。请在运行 systemd 的 Linux 主机上选择主菜单 9「一键部署」。' ;;
+        fresh) die '当前主机尚未部署 Xray。请在运行 systemd 的 Linux 主机上选择主菜单 9「配置向导」。' ;;
     esac
 }
 
@@ -1115,8 +1115,6 @@ deployment_preflight() (
        -f $ASSETS/geosite.dat && ! -L $ASSETS/geosite.dat &&
        -f $UNIT && ! -L $UNIT ]] || die '管理实例的核心、配置或 systemd 服务文件不完整'
     if command -v jq >/dev/null; then
-        engine_json_equal "$STATE" <(initial_state) ||
-            die '部署向导仅适用于初始配置。已有配置可用 9 → 4 添加节点，或从主菜单管理 WireGuard、出站和路由'
         engine_json_equal "$CONFIG" <(render_state "$STATE") ||
             die '运行配置被外部修改或无效，拒绝覆盖'
     fi
@@ -1505,7 +1503,7 @@ node_generate_credential() {
 }
 
 node_add() {
-    node_configure add "$@"
+    node_configure add legacy "$@"
 }
 
 initialize_role() {
@@ -1518,7 +1516,18 @@ initialize_role() {
     initial_state > "$WORK/initial-state.json"
     engine_json_equal "$STATE" "$WORK/initial-state.json" ||
         die '初始化模板仅适用于初始配置；请用节点、出站和路由命令管理已有配置'
-    node_configure "$role" "$@"
+    node_configure "$role" legacy "$@"
+}
+
+configure_role() {
+    local role=${1:-}
+    case "$role" in
+        standalone|relay|exit) ;;
+        *) usage_error '请指定配置向导角色 standalone、relay 或 exit' ;;
+    esac
+    shift
+    lock_manager
+    node_configure "$role" wizard "$@"
 }
 
 private_network_prefix() {
@@ -1578,6 +1587,16 @@ wireguard_host_valid() {
     fi
 }
 
+wireguard_link_host_valid() {
+    local host=$1
+    if [[ $host == \[*\] ]]; then
+        [[ $host == *:* ]] || return 1
+        host=${host#\[}
+        host=${host%\]}
+    fi
+    wireguard_host_valid "$host"
+}
+
 wireguard_parse_link() {
     local link=$1 exit_key relay_key host port slot
     local pattern='^wireguard://([A-Za-z0-9_-]{43})@(\[[A-Fa-f0-9:.]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})\?peer=([A-Za-z0-9_-]{43})(&slot=([1-9][0-9]{0,2}))?$'
@@ -1589,18 +1608,31 @@ wireguard_parse_link() {
     slot=${BASH_REMATCH[6]:-2}
     [[ $exit_key != "$relay_key" ]] && wireguard_public_key_valid "$exit_key" &&
         wireguard_public_key_valid "$relay_key" && (( 10#$port >= 1 && 10#$port <= 65535 && slot >= 2 && slot <= 254 )) || return 1
-    # Brackets delimit an IPv6 address in the URI and are not part of the IP itself.
-    if [[ $host == \[*\] ]]; then
-        [[ $host == *:* ]] || return 1
-        local unbracketed=${host#\[}
-        wireguard_host_valid "${unbracketed%\]}" || return 1
-    else
-        wireguard_host_valid "$host" || return 1
-    fi
+    wireguard_link_host_valid "$host" || return 1
     wireguard_exit_key=$exit_key
     wireguard_relay_key=$relay_key
     wireguard_endpoint="$host:$((10#$port))"
     wireguard_slot=$slot
+}
+
+wireguard_parse_invite() {
+    local link=$1 exit_key host port slot
+    local pattern='^wireguard://([A-Za-z0-9_-]{43})@(\[[A-Fa-f0-9:.]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})\?invite=([1-9][0-9]{0,2})$'
+    [[ $link =~ $pattern ]] || return 1
+    exit_key=${BASH_REMATCH[1]}
+    host=${BASH_REMATCH[2]}
+    port=${BASH_REMATCH[3]}
+    slot=${BASH_REMATCH[4]}
+    wireguard_public_key_valid "$exit_key" && wireguard_link_host_valid "$host" &&
+        (( 10#$port >= 1 && 10#$port <= 65535 && slot >= 2 && slot <= 254 )) || return 1
+    wireguard_exit_key=$exit_key
+    wireguard_endpoint="$host:$((10#$port))"
+    wireguard_slot=$slot
+}
+
+wireguard_parse_identity() {
+    [[ $1 =~ ^wireguard://([A-Za-z0-9_-]{43})\?role=relay$ ]] || return 1
+    wireguard_normalize_public_key "${BASH_REMATCH[1]}"
 }
 
 x25519_encode_key() {
@@ -1649,8 +1681,13 @@ def wg_addresses($slot):
   | ($slot / 16 | floor) as $hi | ($slot % 16) as $lo
   | (if $hi == 0 then "" else $hex[$hi:$hi + 1] end) + $hex[$lo:$lo + 1] as $suffix
   | ["10.66.66.\($slot)/32", "fd64:0:0:66::\($suffix)/128"];
+def wg_client_addresses($slot): wg_addresses($slot) | map(split("/")[0]);
 def wg_slot:
   .allowedIPs[0] | capture("^10\\.66\\.66\\.(?<slot>[1-9][0-9]{0,2})/32\\z").slot | tonumber;
+def wg_next_slot:
+  map(wg_slot) as $taken
+  | first(range(2; 255) as $candidate | select(($taken | index($candidate)) == null) | $candidate)
+    // error("WireGuard 对端地址已用完");
 def wg_inbound_valid:
   try (
     .protocol == "wireguard" and keys == ["listen", "port", "protocol", "settings", "tag"] and
@@ -1711,13 +1748,20 @@ wireguard_write_upstream() {
     if IFS= read -r -d '' -n 513 link < "$file"; then
         die '无效的 WireGuard 上游链接文件'
     fi
-    wireguard_parse_link "${link%$'\n'}" || die '无效的 WireGuard 上游链接'
-    wireguard_require_relay_key "$wireguard_relay_key"
+    link=${link%$'\n'}
+    if wireguard_parse_link "$link"; then
+        wireguard_require_relay_key "$wireguard_relay_key"
+    elif wireguard_parse_invite "$link"; then
+        wireguard_relay_key=$(wireguard_key) || return 1
+        [[ $wireguard_exit_key != "$wireguard_relay_key" ]] || die '线路机公钥不能与落地机公钥相同'
+    else
+        die '无效的 WireGuard 上游链接'
+    fi
     openssl pkey -in "$BASE/wireguard-relay.pem" -passin pass: -outform DER | x25519_encode_key > "$WORK/wireguard-private" ||
         die '无法读取线路机 WireGuard 私钥'
     wireguard_jq '
         {protocol: "wireguard", settings: {
-          secretKey: $secret, address: (wg_addresses($slot) | map(split("/")[0])), noKernelTun: true,
+          secretKey: $secret, address: wg_client_addresses($slot), noKernelTun: true,
           peers: [{publicKey: $peer, endpoint: $endpoint, allowedIPs: ["0.0.0.0/0", "::/0"]}]
         }}
     ' -n --arg endpoint "$wireguard_endpoint" --arg peer "$wireguard_exit_key" \
@@ -1761,11 +1805,66 @@ wireguard_export_peer() {
     wireguard_endpoint="$host:$((10#$port))"
 }
 
+wireguard_bound_link() {
+    local exit_key=$1 endpoint=$2 relay_key=$3 slot=$4 suffix=
+    if (( slot != 2 )); then suffix="&slot=$slot"; fi
+    printf 'wireguard://%s@%s?peer=%s%s\n' "$exit_key" "$endpoint" "$relay_key" "$suffix"
+}
+
 wireguard_export_link() {
-    local wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot suffix=
+    local wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
     wireguard_export_peer "$@" || return 1
-    if (( wireguard_slot != 2 )); then suffix="&slot=$wireguard_slot"; fi
-    printf 'wireguard://%s@%s?peer=%s%s\n' "$wireguard_exit_key" "$wireguard_endpoint" "$wireguard_relay_key" "$suffix"
+    wireguard_bound_link "$wireguard_exit_key" "$wireguard_endpoint" "$wireguard_relay_key" "$wireguard_slot"
+}
+
+wireguard_export_invite() {
+    local tag=$1 host=${2-} entry port slot saved_host exit_key
+    require_tag "$tag"
+    entry=$(wireguard_jq '
+        if (.disabled_nodes | index($tag)) != null then error("WireGuard 落地入站已停用") else . end
+        | (.advertise[$tag] // "") as $host
+        | wg_managed_node($tag)
+        | [.port, (.settings.peers | wg_next_slot), $host] | @tsv
+    ' -r --arg tag "$tag" "$STATE") || return 1
+    IFS=$'\t' read -r port slot saved_host <<<"$entry"
+    host=${host:-$saved_host}
+    wireguard_host_valid "$host" || die '请提供线路机可访问的落地机域名或 IP'
+    require_port "$port"
+    exit_key=$(wireguard_server_public "$tag") || die '无法导出落地机 WireGuard 公钥'
+    if [[ $host == *:* ]]; then host="[$host]"; fi
+    printf 'wireguard://%s@%s:%d?invite=%d\n' "$exit_key" "$host" "$((10#$port))" "$slot"
+}
+
+wireguard_export_reply() {
+    local relay_key entry slot exit_key endpoint secret upstream_key link outbound_tag=${1-}
+    local wireguard_exit_key wireguard_endpoint wireguard_relay_key wireguard_slot
+    if (( $# == 0 )); then
+        relay_key=$(wireguard_key) || return 1
+        printf 'wireguard://%s?role=relay\n' "$relay_key"
+        return
+    fi
+    (( $# == 1 )) || usage_error '用法：wireguard relay-link [OUTBOUND]'
+    require_tag "$outbound_tag"
+    entry=$(wireguard_jq '
+        (.config.outbounds | .[tag_index($tag)]) as $outbound
+        | $outbound.settings as $settings
+        | (({allowedIPs: [($settings.address[0] + "/32")]} | wg_slot) // 0) as $slot
+        | if $outbound.protocol == "wireguard" and $settings.noKernelTun == true and
+             $slot >= 2 and $slot <= 254 and $settings.address == wg_client_addresses($slot) and
+             ($settings.secretKey | wg_key) and ($settings.peers | length) == 1 and
+             ($settings.peers[0].publicKey | wg_key) and
+             $settings.peers[0].allowedIPs == ["0.0.0.0/0", "::/0"] and
+             ($settings.peers[0].endpoint | type) == "string"
+          then [$slot, $settings.peers[0].publicKey, $settings.peers[0].endpoint, $settings.secretKey] | @tsv
+          else error("当前上游不符合 xrayctl WireGuard 线路配置") end
+    ' -r --arg tag "$outbound_tag" "$STATE") || return 1
+    IFS=$'\t' read -r slot exit_key endpoint secret <<<"$entry"
+    need openssl
+    upstream_key=$(printf '%s' "$secret" | x25519_public_key) || die '无法读取 WireGuard 上游公钥'
+    wireguard_require_relay_key "$upstream_key"
+    link=$(wireguard_bound_link "$exit_key" "$endpoint" "$upstream_key" "$slot") || return 1
+    wireguard_parse_link "$link" || die '无效的 WireGuard 上游地址或公钥'
+    printf '%s\n' "$link"
 }
 
 wireguard_export_profile() {
@@ -1780,7 +1879,7 @@ wireguard_export_profile() {
 }
 
 wireguard_peer_command() {
-    local operation=${1-} tag peer server
+    local operation=${1-} tag peer server requested_slot=0 wireguard_exit_key= wireguard_relay_key wireguard_endpoint wireguard_slot
     case "$operation" in
         list)
             (( $# == 2 )) || usage_error '用法：wireguard peer list TAG'
@@ -1790,38 +1889,51 @@ wireguard_peer_command() {
             return
             ;;
         add)
-            (( $# == 3 )) || usage_error '用法：wireguard peer add TAG KEY'
+            (( $# == 3 )) || usage_error '用法：wireguard peer add TAG KEY|LINK'
             ;;
         remove)
             (( $# == 4 )) && [[ $2 == --yes || $4 == --yes ]] ||
                 usage_error '用法：wireguard peer remove TAG KEY --yes'
             if [[ $2 == --yes ]]; then shift; fi
             ;;
-        *) usage_error '用法：wireguard peer {list|add|remove} TAG [KEY] [--yes]' ;;
+        *) usage_error '用法：wireguard peer {list|add|remove} TAG [KEY|LINK] [--yes]' ;;
     esac
     tag=$2
     require_tag "$tag"
-    peer=$(wireguard_normalize_public_key "$3") || die '无效的 WireGuard 对端公钥'
+    if [[ $operation == add && $3 == wireguard://* ]]; then
+        if wireguard_parse_link "$3"; then
+            peer=$wireguard_relay_key
+            requested_slot=$wireguard_slot
+        else
+            peer=$(wireguard_parse_identity "$3") || die '无效的线路机 WireGuard 配对链接'
+        fi
+    else
+        peer=$(wireguard_normalize_public_key "$3") || die '无效的 WireGuard 对端公钥'
+    fi
     server=$(wireguard_server_public "$tag") || die '无法读取 WireGuard 落地入站'
+    [[ -z $wireguard_exit_key || $wireguard_exit_key == "$server" ]] || die '此配对链接属于其他 WireGuard 落地节点'
     [[ $server != "$peer" ]] || die '不能将落地机的 WireGuard 公钥用作对端公钥'
     change_state node_mutate "$WIREGUARD_JSON_FILTERS"'
         (.config.inbounds | tag_index($tag)) as $index
         | .config.inbounds[$index] |= (
             if wg_inbound_valid then . else error("此入站须由 WireGuard 落地模板创建或与模板一致") end
             | .settings.peers |= (
-                any(.[]; .publicKey == $peer) as $exists
+                (first(.[] | select(.publicKey == $peer)) // null) as $existing
                 | if $operation == "remove" then
-                    if $exists then map(select(.publicKey != $peer)) else error("找不到此 WireGuard 对端") end
-                  elif $exists then error("此 WireGuard 对端已存在")
+                    if $existing != null then map(select(.publicKey != $peer)) else error("找不到此 WireGuard 对端") end
+                  elif $existing != null then
+                    if $requested == 0 then error("此 WireGuard 对端已存在")
+                    elif ($existing | wg_slot) == $requested then .
+                    else error("此 WireGuard 对端已使用其他隧道地址") end
                   else
-                    map(wg_slot) as $taken
-                    | (first(range(2; 255) as $candidate | select(($taken | index($candidate)) == null) | $candidate)
-                        // error("WireGuard 对端地址已用完")) as $slot
+                    (if $requested == 0 then wg_next_slot
+                     elif any(.[]; wg_slot == $requested) then error("此隧道地址已被其他对端使用，请重新导出邀请")
+                     else $requested end) as $slot
                     | . + [{publicKey: $peer, allowedIPs: wg_addresses($slot)}]
                   end
             )
         )
-    ' --arg tag "$tag" --arg peer "$peer" --arg operation "$operation"
+    ' --arg tag "$tag" --arg peer "$peer" --arg operation "$operation" --argjson requested "$requested_slot"
 }
 
 wireguard_list() {
@@ -2098,9 +2210,129 @@ reality_server_settings() {
         '{target: $target, serverNames: [$name], privateKey: $private_key, shortIds: [$short_id]}'
 }
 
+IFS= read -r -d '' WIZARD_ROUTING_FILTERS <<'JQ' || true
+def wizard_field_route: (.type // "field") == "field" and (.outboundTag | type) == "string" and
+  (del(.type, .inboundTag, .outboundTag, .ruleTag) | length) == 0;
+def wizard_applies_to($tag): (.inboundTag // [] | index($tag)) != null;
+def wizard_blanket_route:
+  (.type // "field") == "field" and
+  (.network | if type == "string" then (split(",") | sort) == ["tcp", "udp"] else false end) and
+  (del(.type, .inboundTag, .network, .outboundTag, .balancerTag, .ruleTag) | length) == 0;
+def wizard_landing_rule($config; $tag):
+  .outboundTag as $outbound
+  | (first($config.outbounds[] | select(.tag == $outbound) | .protocol) // "") as $protocol
+  | .inboundTag == [$tag] and (.type // "field") == "field" and
+    (if has("sourceIP") or has("source") then
+        $protocol == "freedom" and (has("sourceIP") != has("source")) and
+        ((.sourceIP // .source) | type == "array" and length > 0) and
+        (del(.type, .inboundTag, .outboundTag, .sourceIP, .source, .ruleTag) | length) == 0
+      else $protocol == "blackhole" and wizard_field_route end);
+def wizard_guarded_exit($tag):
+  .config as $config
+  | (node($tag).protocol | IN("socks", "trojan")) and
+    ((.wizard_roles[$tag] // "") as $role
+     | $role == "exit" or any($config.routing.rules[]?;
+         wizard_landing_rule($config; $tag) and ($role != "relay" or has("sourceIP") or has("source"))));
+def wizard_default_routes($tag):
+  if (.config.routing.script // "") != "" then error("此节点使用自定义路由脚本，请先在路由菜单检查")
+  elif wizard_guarded_exit($tag) then error("请使用落地机的来源地址设置，以保留访问限制")
+  elif any(.config.routing.rules[]?; wizard_applies_to($tag) and (wizard_field_route | not))
+  then error("此节点包含条件路由或负载均衡，请先在路由菜单检查")
+  else . end;
+def wizard_route_entry($tag; $outbound):
+  {type: "field", inboundTag: [$tag], outboundTag: $outbound};
+def wizard_pending_target($tag):
+  (.wizard_upstreams[$tag] // "") as $pending
+  | if .wizard_roles[$tag] == "relay" and
+      any(.config.outbounds[]; .tag == $pending and .protocol == "blackhole") then $pending else null end;
+def wizard_clear_pending_route($tag):
+  wizard_pending_target($tag) as $pending
+  | if $pending != null then
+      .config.routing.rules |= ((. // []) |
+        map(select(.inboundTag != [$tag] or .outboundTag != $pending or (wizard_field_route | not))))
+    else . end;
+def wizard_set_route($tag; $outbound):
+  wizard_default_routes($tag)
+  | wizard_clear_pending_route($tag)
+  | (.config.routing.rules // []) as $rules
+  | (first($rules | to_entries[] | select(.value | .inboundTag == [$tag] and wizard_field_route)) // {}) as $existing
+  | (first($rules | to_entries[] | select(.value |
+       (wizard_field_route and wizard_applies_to($tag)) or
+       (wizard_blanket_route and (.inboundTag == null or wizard_applies_to($tag))))) // {}) as $anchor
+  | ($anchor.key // ($rules | length)) as $index
+  | (($existing.value // wizard_route_entry($tag; $outbound)) | .outboundTag = $outbound) as $rule
+  | .config.routing.rules = ($rules[:$index] + [$rule] +
+      [$rules | to_entries[] | select(.key >= $index and .key != $existing.key) | .value]);
+def wizard_free_tag($base):
+  (.config.outbounds | map(.tag)) as $tags
+  | if ($tags | index($base)) == null then $base
+    else first(range(2; ($tags | length) + 3) | ("-" + tostring) as $suffix
+      | $base[:64 - ($suffix | length)] + $suffix | . as $next | select(($tags | index($next)) == null)) end;
+def wizard_builtin_type($protocol):
+  .protocol == $protocol and (.settings.redirect // "") == "" and
+  (.proxySettings // {} | length) == 0 and (.streamSettings // {} | length) == 0;
+def wizard_replaced_landing_rule($config; $tag):
+  .outboundTag as $outbound
+  | wizard_landing_rule($config; $tag) or (.inboundTag == [$tag] and wizard_field_route and
+      any($config.outbounds[]; .tag == $outbound and wizard_builtin_type("freedom")));
+def wizard_builtin($label; $protocol):
+  first(.config.outbounds[] | select(.tag == $label and wizard_builtin_type($protocol)) | .tag)
+  // first(.config.outbounds[] | select(wizard_builtin_type($protocol)) | .tag) // null;
+def wizard_ensure_builtin($label; $protocol):
+  wizard_builtin($label; $protocol) as $tag
+  | if $tag != null then . else
+      wizard_free_tag($label) as $tag
+      | .config.outbounds += [{tag: $tag, protocol: $protocol}]
+    end;
+def wizard_set_exit_source($tag; $source):
+  .config as $config
+  | if (.config.routing.script // "") != "" then error("此节点使用自定义路由脚本，请先在路由菜单检查")
+    elif any($config.routing.rules[]?;
+      wizard_applies_to($tag) and (.ruleTag != null or (wizard_replaced_landing_rule($config; $tag) | not)))
+    then error("此节点包含其他条件或共享路由，请先在路由菜单检查") else . end
+  | wizard_ensure_builtin("direct"; "freedom")
+  | wizard_ensure_builtin("block"; "blackhole")
+  | wizard_builtin("direct"; "freedom") as $direct
+  | wizard_builtin("block"; "blackhole") as $block
+  | .config.routing.rules |= ([(wizard_route_entry($tag; $direct) + {sourceIP: [$source]}),
+      wizard_route_entry($tag; $block)] + [(. // [])[] | select(wizard_replaced_landing_rule($config; $tag) | not)])
+  | .wizard_roles[$tag] = "exit";
+def wizard_shared_outbound($tag; $outbound):
+  .config.outbounds[0].tag == $outbound or
+  any(.config.routing.rules[]?; .outboundTag == $outbound and .inboundTag != [$tag]) or
+  any(.config.outbounds[]; .proxySettings.tag == $outbound or .streamSettings.sockopt.dialerProxy == $outbound) or
+  any(.config.routing.balancers[]?; .fallbackTag == $outbound or
+    any(.selector[]?; . as $prefix | $outbound | startswith($prefix)));
+def wizard_relay_outbound($tag; $base; $settings):
+  wizard_default_routes($tag)
+  | wizard_clear_pending_route($tag)
+  | (.wizard_upstreams[$tag] // "") as $owned
+  | (if $owned != "" and any(.config.outbounds[]; .tag == $owned) and
+         (wizard_shared_outbound($tag; $owned) | not)
+    then $owned else wizard_free_tag($base) end) as $outbound
+  | ($settings | .tag = $outbound) as $entry
+  | .config.outbounds |= (if any(.[]; .tag == $outbound)
+      then map(if .tag == $outbound then $entry else . end) else . + [$entry] end)
+  | .wizard_upstreams[$tag] = $outbound
+  | .wizard_roles[$tag] = "relay"
+  | if $settings.protocol == "blackhole" then
+      .config.routing.rules |= ([wizard_route_entry($tag; $outbound)] + (. // []))
+    else wizard_set_route($tag; $outbound) end;
+JQ
+
+wizard_upstream_tag() {
+    local tag=$1 digest
+    if (( ${#tag} <= 55 )); then
+        printf 'upstream-%s\n' "$tag"
+    else
+        digest=$(printf '%s' "$tag" | sha256sum) || return 1
+        printf 'upstream-%s-%s\n' "${tag:0:38}" "${digest:0:16}"
+    fi
+}
+
 node_configure() {
-    local mode=$1
-    shift
+    local mode=$1 entrypoint=$2
+    shift 2
     local -a operands=()
     local -A options=()
     local -a upstream_arg=(--argjson upstream '[]') reality_arg=(--argjson reality null)
@@ -2109,10 +2341,13 @@ node_configure() {
     local node_tag protocol port listen user transport vision cert domain path service_name host input disabled source= source_protocol
     local value_options='--protocol --port --listen --user --transport --cert --domain --path --service-name --json --host'
     local switches='--vision --allow-cleartext --disabled'
-    local security socks_tls
+    local security socks_tls wireguard_peer_key= upstream_tag=upstream
     case "$mode" in
         relay) value_options+=' --upstream --wireguard-link --exit-link' ;;
-        exit) value_options='--listen --port --user --source --cert --domain --wireguard-peer-key'; switches='--wireguard --socks-tls' ;;
+        exit)
+            value_options='--listen --port --user --source --cert --domain --host --wireguard-peer-key --wireguard-peer-link'
+            switches='--wireguard --socks-tls'
+            ;;
     esac
     if [[ $mode != exit ]]; then value_options+=' --security --target'; fi
     parse_options "$value_options" "$switches" "$@"
@@ -2122,6 +2357,9 @@ node_configure() {
     fi
     node_tag=${operands[0]}
     require_tag "$node_tag"
+    if [[ $entrypoint == wizard && $mode == relay ]]; then
+        upstream_tag=$(wizard_upstream_tag "$node_tag") || return 1
+    fi
     protocol=${options[--protocol]-vless}
     port=${options[--port]-443}
     listen=${options[--listen]-127.0.0.1}
@@ -2148,27 +2386,40 @@ node_configure() {
             elif [[ ${options[--wireguard-link]+set} ]]; then
                 [[ ! ${options[--upstream]+set} ]] || usage_error '--wireguard-link 与 --upstream 只能选一个'
                 wireguard_write_upstream "${options[--wireguard-link]}" > "$WORK/init-upstream.json" || return 1
-            else
+            elif [[ ${options[--upstream]+set} ]]; then
                 [[ -n ${options[--upstream]-} ]] || usage_error '线路机初始化需要 --exit-link FILE、--upstream FILE 或 --wireguard-link FILE'
                 load_private_json "${options[--upstream]}" > "$WORK/init-upstream.json"
                 jq -e '.protocol | strings | select(length > 0 and . != "freedom" and . != "blackhole" and . != "dns" and . != "loopback")' \
                     -- "$WORK/init-upstream.json" >/dev/null || die '上游文件须定义一个可转发流量的 Xray 出站'
+            elif [[ $entrypoint == wizard ]]; then
+                printf '%s\n' '{"protocol":"blackhole"}' > "$WORK/init-upstream.json" || return 1
+            else
+                usage_error '线路机初始化需要 --exit-link FILE、--upstream FILE 或 --wireguard-link FILE'
             fi
             upstream_arg=(--slurpfile upstream "$WORK/init-upstream.json")
             ;;
         exit)
-            if [[ ${options[--wireguard]+set} || ${options[--wireguard-peer-key]+set} ]]; then
+            if [[ ${options[--wireguard]+set} || ${options[--wireguard-peer-key]+set} || ${options[--wireguard-peer-link]+set} ]]; then
                 [[ $socks_tls == false ]] || usage_error '--socks-tls 与 WireGuard 选项不能同时使用'
                 [[ ! ${options[--source]+set} && ! ${options[--cert]+set} && ! ${options[--domain]+set} &&
                    ! ${options[--user]+set} ]] ||
-                    usage_error 'WireGuard 落地机接受 --wireguard、--wireguard-peer-key、--listen 和 --port'
+                    usage_error 'WireGuard 落地机接受 --wireguard、--wireguard-peer-key 或 --wireguard-peer-link、--listen、--port 和 --host'
                 [[ ! ${options[--wireguard-peer-key]+set} || -n ${options[--wireguard-peer-key]} ]] ||
                     usage_error '--wireguard-peer-key 需要非空公钥，可省略此选项稍后添加对端'
+                wireguard_peer_key=${options[--wireguard-peer-key]-}
+                if [[ ${options[--wireguard-peer-link]+set} ]]; then
+                    [[ ! ${options[--wireguard-peer-key]+set} ]] || usage_error '只能指定一种 WireGuard 对端参数'
+                    wireguard_peer_key=$(wireguard_parse_identity "${options[--wireguard-peer-link]}") ||
+                        die '请提供线路机未绑定落地机的 WireGuard 配对链接'
+                fi
+                if [[ ${options[--host]+set} ]]; then
+                    wireguard_host_valid "$host" || die '请输入有效的落地机 IP 或域名'
+                fi
                 protocol=wireguard
                 listen=${options[--listen]-0.0.0.0}
                 port=${options[--port]-51820}
-                host=
             else
+                [[ ! ${options[--host]+set} ]] || usage_error '落地机 --host 仅适用于原生 WireGuard'
                 [[ -n ${options[--listen]-} && -n ${options[--source]-} ]] ||
                     usage_error 'Trojan 或 SOCKS5 落地机需要 --listen IP 和 --source IP/CIDR'
                 if [[ $socks_tls == true ]]; then
@@ -2204,7 +2455,7 @@ node_configure() {
     require_port "$port"
 
     if [[ $protocol == wireguard ]]; then
-        wireguard_write_inbound "$listen" "$port" "${options[--wireguard-peer-key]-}" > "$WORK/node.json" || return 1
+        wireguard_write_inbound "$listen" "$port" "$wireguard_peer_key" > "$WORK/node.json" || return 1
     elif [[ -n $input ]]; then
         [[ ! ${options[--security]+set} && ! ${options[--target]+set} ]] ||
             die '原生 JSON 已包含安全层设置'
@@ -2296,11 +2547,19 @@ node_configure() {
             "${reality_arg[@]}" > "$WORK/node.json" || return 1
     fi
 
-    change_state node_mutate '
-        .config.inbounds += [($inbound[0] | .tag = $tag)]
+    change_state node_mutate "$WIZARD_ROUTING_FILTERS"'
+        if any(.config.inbounds[]; .tag == $tag) then error("节点名已存在：" + $tag)
+        else .config.inbounds += [($inbound[0] | .tag = $tag)] end
         | if $host != "" then .advertise[$tag] = $host else . end
         | if $disabled then .disabled_nodes += [$tag] else . end
-        | if $mode == "relay" then
+        | if $entrypoint == "wizard" then
+            .wizard_roles[$tag] = $mode
+            | if $mode == "relay" then wizard_relay_outbound($tag; $upstream_tag; $upstream[0])
+              elif $mode == "exit" and $inbound[0].protocol != "wireguard" then wizard_set_exit_source($tag; $source)
+              else wizard_ensure_builtin("direct"; "freedom")
+                | wizard_builtin("direct"; "freedom") as $direct | wizard_set_route($tag; $direct)
+              end
+          elif $mode == "relay" then
             .config.outbounds += [($upstream[0] | .tag = "upstream")]
             | .config.routing.rules += [{type: "field", inboundTag: [$tag], outboundTag: "upstream"}]
           elif $mode == "exit" and $inbound[0].protocol == "wireguard" then
@@ -2312,7 +2571,271 @@ node_configure() {
             ]
           else . end
     ' --arg tag "$node_tag" --slurpfile inbound "$WORK/node.json" --arg host "$host" --argjson disabled "$disabled" \
-        --arg mode "$mode" --arg source "$source" "${upstream_arg[@]}"
+        --arg mode "$mode" --arg source "$source" --arg entrypoint "$entrypoint" --arg upstream_tag "$upstream_tag" \
+        "${upstream_arg[@]}"
+}
+
+wizard_probe_config() {
+    local tag=$1 address=$2 port=$3 password=$WORK/wizard-proxy-password reality_public=$WORK/wizard-reality-public
+    : > "$reality_public" || return 1
+    if node_jq 'node($tag).streamSettings.security == "reality"' --arg tag "$tag" "$STATE" >/dev/null; then
+        reality_client_key "$tag" > "$reality_public" || die '无法读取 REALITY 客户端密钥'
+    fi
+    node_jq '
+        def probe_stream($host; $public):
+          . as $stream | (.network // "raw") as $network
+          | (.security // "none") as $security
+          | if $security == "tls" then
+              {network: $network, security: "tls", tlsSettings: {serverName: $host, useSystemCA: true}}
+              | if $network == "grpc" then .tlsSettings.alpn = ["h2"] else . end
+            elif $security == "reality" and ($network | IN("raw", "tcp")) and $public != "" then
+              {network: $network, security: "reality", realitySettings: {
+                serverName: ($stream.realitySettings.serverNames[0] // error("REALITY 缺少服务器名称")),
+                fingerprint: "chrome", password: $public, shortId: ($stream.realitySettings.shortIds[0] // "")}}
+            elif $security == "none" then {network: $network}
+            else error("此安全层需要使用外部客户端测试") end
+          | if $network == "ws" then
+              .wsSettings = {path: ($stream.wsSettings.path // "/"), host: ($stream.wsSettings.host // $host)}
+            elif $network == "grpc" then
+              .grpcSettings = {serviceName: ($stream.grpcSettings.serviceName // error("gRPC 缺少服务名")),
+                               multiMode: ($stream.grpcSettings.multiMode // false)}
+            elif $network == "xhttp" then
+              .xhttpSettings = {path: ($stream.xhttpSettings.path // "/"), host: ($stream.xhttpSettings.host // $host),
+                                mode: ($stream.xhttpSettings.mode // "auto")}
+            elif $network | IN("raw", "tcp") then .
+            else error("此传输需要使用外部客户端测试") end;
+        (.disabled_users[$tag] // []) as $disabled
+        | if (.disabled_nodes | index($tag)) != null then error("节点已禁用") else . end
+        | (.advertise[$tag] // "") as $host
+        | node($tag) as $node | $node.protocol as $protocol
+        | if $protocol | IN("vless", "vmess", "trojan", "shadowsocks", "socks", "http") then .
+          else error("此入站需要从线路机或外部客户端测试") end
+        | ($node | user_field) as $field
+        | ($node.settings[$field] | map(select((user_name // "") as $member | ($disabled | index($member)) == null))) as $users
+        | (first($users[] | select(user_name == "default")) // $users[0] // error("没有已启用的用户")) as $user
+        | {address: $address, port: $node.port} as $server
+        | if $protocol == "vless" then
+            {vnext: [$server + {users: [{id: $user.id, encryption: "none", flow: ($user.flow // "")}]}]}
+          elif $protocol == "vmess" then {vnext: [$server + {users: [{id: $user.id, security: "auto"}]}]}
+          elif $protocol == "trojan" then $server + {password: $user.password}
+          elif $protocol == "shadowsocks" then
+            if ($node.settings.method | IN("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm")) and $user.address == null
+            then $server + {method: $node.settings.method, password: ($node.settings.password + ":" + $user.password)}
+            else error("此 Shadowsocks 配置需要使用外部客户端测试") end
+          else {servers: [$server + {users: [{user: $user.user, pass: $user.pass}]}]} end as $settings
+        | ($node.streamSettings // {})
+        | if .security == "tls" and $host == "" then error("请先填写 TLS 节点的连接域名") else . end
+        | {log: {loglevel: "error"},
+           inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks",
+                       settings: {auth: "password", accounts: [{user: "probe", pass: $password}]}}],
+           outbounds: [{protocol: $protocol, settings: $settings, streamSettings: probe_stream($host; $public)}]}
+    ' --arg tag "$tag" --arg address "$address" --argjson port "$port" \
+        --rawfile password "$password" --rawfile public "$reality_public" "$STATE"
+}
+
+wizard_connection_probe() (
+    local tag=${1:-} url=${2:-https://example.com/} directory client_pid= address port attempt result listeners
+    local password
+    (( $# >= 1 && $# <= 2 )) || usage_error '用法：wizard probe TAG [HTTP_URL]'
+    require_tag "$tag"
+    [[ $url =~ ^https?://[^/@?#[:space:]]+([/?#].*)?$ && ! $url =~ [[:space:][:cntrl:]] ]] ||
+        usage_error '请输入有效的 HTTP 或 HTTPS 测试地址'
+    need curl setpriv ss
+    [[ -x $CORE ]] || die '未安装 Xray 内核'
+    ensure_no_drift
+    service_active || die '请先启动 Xray 服务'
+    address=$(node_jq 'node($tag).listen // "0.0.0.0"' -r --arg tag "$tag" "$STATE") || return 1
+    case "$address" in
+        0.0.0.0) address=127.0.0.1 ;;
+        ::) address=::1 ;;
+    esac
+    require_ip "$address"
+    directory=$(mktemp -d /tmp/xrayctl-probe.XXXXXXXX) || die '无法创建测试目录'
+    trap 'if [[ -n $client_pid ]]; then kill "$client_pid" 2>/dev/null || true; wait "$client_pid" 2>/dev/null || true; fi
+          rm -rf -- "$directory"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    chgrp xray "$directory" && chmod 0710 "$directory" || die '无法准备测试客户端权限'
+    for ((attempt=0; attempt<12; attempt++)); do
+        port=$((49152 + RANDOM % 16384))
+        listeners=$(ss -H -ltn "sport = :$port") || die '无法检查本机测试端口'
+        [[ -z $listeners ]] && break
+    done
+    [[ -z $listeners ]] || die '没有可用的本机测试端口'
+    password=$(uuid) || die '无法生成测试客户端密码'
+    printf '%s' "$password" > "$WORK/wizard-proxy-password" || return 1
+    printf 'proxy-user = "probe:%s"\n' "$password" > "$WORK/wizard-curl.conf" || return 1
+    wizard_probe_config "$tag" "$address" "$port" > "$WORK/wizard-client.json" || return 1
+    install -g xray -m 0640 "$WORK/wizard-client.json" "$directory/config.json" || die '无法写入测试客户端配置'
+    XRAY_LOCATION_ASSET=$ASSETS setpriv --reuid xray --regid xray --init-groups --no-new-privs \
+        "$CORE" run -c "$directory/config.json" </dev/null > "$WORK/wizard-client.log" 2>&1 &
+    client_pid=$!
+    for ((attempt=0; attempt<30; attempt++)); do
+        kill -0 "$client_pid" 2>/dev/null || die '测试客户端启动失败，请检查该节点的协议和传输设置'
+        listeners=$(ss -H -ltn "sport = :$port") || die '无法检查本机测试端口'
+        [[ -n $listeners ]] && break
+        sleep 0.1
+    done
+    [[ -n $listeners ]] || die '测试客户端启动超时'
+    result=$(curl --disable --config "$WORK/wizard-curl.conf" --silent --show-error --noproxy '' \
+        --proxy "socks5h://127.0.0.1:$port" \
+        --proto '=http,https' --globoff --disallow-username-in-url --connect-timeout 5 --max-time 15 \
+        --output /dev/null --write-out '%{http_code}' -- "$url" 2> "$WORK/wizard-curl.log") &&
+        [[ $result =~ ^[1-5][0-9]{2}$ ]] || die '测试请求失败，请检查节点证书、路由、落地机连接和测试地址'
+    printf '联通正常。节点 %s 通过本机入站访问测试地址，HTTP %s。\n' "$tag" "$result"
+)
+
+wizard_probe_hmac() {
+    local key_file=$1 proof=$2 expected=${3:-}
+    python3 - "$key_file" "$proof" "$expected" <<'PY'
+import hashlib
+import hmac
+import json
+import pathlib
+import sys
+
+key_file, proof, expected = sys.argv[1:]
+keys = pathlib.Path(key_file).read_bytes()
+if key_file.endswith(".json"):
+    keys = [key.encode("utf-8") for key in json.loads(keys)]
+else:
+    keys = [keys]
+signatures = [hmac.new(key, proof.encode("ascii"), hashlib.sha256).hexdigest() for key in keys]
+if expected:
+    sys.exit(0 if any(hmac.compare_digest(signature, expected) for signature in signatures) else 1)
+print(signatures[0])
+PY
+}
+
+wizard_wg_receipt_key() {
+    local public=$1
+    {
+        printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x6e\x03\x21\x00'
+        printf '%s=' "$public" | tr '_-' '/+' | base64 -d
+    } > "$WORK/wizard-receipt-public.der" || return 1
+    openssl pkeyutl -derive -keyform DER -inkey "$WORK/wizard-receipt-private.der" \
+        -peerform DER -peerkey "$WORK/wizard-receipt-public.der" -out "$WORK/wizard-receipt-key" 2>/dev/null
+}
+
+wizard_export_probe_receipt() {
+    local tag=$1 upstream=${2:-upstream} wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
+    local reply payload timestamp signature kind host port user password
+    require_tag "$tag"
+    require_tag "$upstream"
+    kind=$(node_jq '.config.outbounds | .[tag_index($tag)].protocol' -r --arg tag "$upstream" "$STATE") || return 1
+    timestamp=$(date +%s) || return 1
+    case $kind in
+        wireguard)
+            need openssl python3
+            reply=$(wireguard_export_reply "$upstream") || return 1
+            wireguard_parse_link "$reply" || return 1
+            openssl pkey -in "$BASE/wireguard-relay.pem" -passin pass: -outform DER \
+                > "$WORK/wizard-receipt-private.der" 2>/dev/null || return 1
+            wizard_wg_receipt_key "$wireguard_exit_key" || return 1
+            payload="xrayctl-check://wireguard/$wireguard_relay_key?exit=$wireguard_exit_key&slot=$wireguard_slot&port=${wireguard_endpoint##*:}&time=$timestamp"
+            ;;
+        trojan|socks)
+            reply=$(node_jq '
+                (.config.outbounds | .[tag_index($tag)]) as $outbound
+                | ($outbound.streamSettings.security // "none") as $security
+                | if $outbound.protocol == "trojan" and $security == "tls" then
+                    $outbound.settings | ["trojan", .address, .port, "-", .password]
+                  elif $outbound.protocol == "socks" and ($security | IN("none","tls")) and
+                       ($outbound.settings.servers | length) == 1 and ($outbound.settings.servers[0].users | length) == 1 then
+                    $outbound.settings.servers[0]
+                    | [(if $security == "tls" then "socks-tls" else "socks" end), .address, .port, .users[0].user, .users[0].pass]
+                  else empty end | @tsv
+            ' -r --arg tag "$upstream" "$STATE") || return 0
+            IFS=$'\t' read -r kind host port user password <<< "$reply"
+            wireguard_host_valid "$host" && [[ $password =~ ^([A-Za-z0-9_-]{32}|[A-Za-z0-9_-]{43})$ ]] || return 0
+            [[ $user == - || $user =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$ ]] || return 0
+            require_port "$port"
+            need python3
+            if [[ $host == *:* ]]; then host="[$host]"; fi
+            printf '%s' "$password" > "$WORK/wizard-receipt-key" || return 1
+            payload="xrayctl-check://$kind/$host:$((10#$port))?user=$user&time=$timestamp"
+            ;;
+        *) return 0 ;;
+    esac
+    signature=$(wizard_probe_hmac "$WORK/wizard-receipt-key" "$payload") || return 1
+    printf '线路机联通验证凭据。请粘贴到落地机的配置向导。\n%s&mac=%s\n' "$payload" "$signature"
+}
+
+wizard_wg_verify_receipt() {
+    local tag=$1 relay_key=$2 exit_key=$3 slot=$4 port=$5 server
+    need openssl
+    wireguard_public_key_valid "$relay_key" && wireguard_public_key_valid "$exit_key" || die '联通验证凭据的公钥无效'
+    server=$(wireguard_server_public "$tag") || return 1
+    [[ $server == "$exit_key" ]] || die '联通验证凭据对应其他落地节点'
+    if ! wireguard_jq '
+        wg_managed_node($tag) | (.port | tonumber) == $port and
+            any(.settings.peers[]; .publicKey == $peer and wg_slot == $slot)
+    ' --arg tag "$tag" --arg peer "$relay_key" --argjson port "$port" --argjson slot "$slot" "$STATE" >/dev/null; then
+        die '联通验证凭据与本机端口或已登记的线路机不匹配'
+    fi
+    {
+        printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'
+        { wireguard_jq 'wg_managed_node($tag).settings.secretKey' -rj --arg tag "$tag" "$STATE" && printf '='; } |
+            tr '_-' '/+' | base64 -d
+    } > "$WORK/wizard-receipt-private.der" || return 1
+    wizard_wg_receipt_key "$relay_key"
+}
+
+wizard_tcp_verify_receipt() {
+    local tag=$1 kind=$2 host=$3 port=$4 user=$5 facts=$6 address
+    wireguard_link_host_valid "$host" || die '联通验证凭据中的地址无效'
+    host=${host#\[} host=${host%\]}
+    address=$(jq -r '.host // ""' <<< "$facts") || return 1
+    if [[ ${address,,} != "${host,,}" ]]; then
+        if [[ $host == *:* && $address == *:* ]]; then
+            [[ $(normalize_cidr "$address") == "$(normalize_cidr "$host")" ]] || die '联通验证凭据对应其他落地地址'
+        else
+            die '联通验证凭据对应其他落地地址'
+        fi
+    fi
+    node_jq '
+        (.disabled_users[$tag] // []) as $disabled
+        | node($tag) as $inbound
+        | ($inbound.streamSettings.security // "none") as $security
+        | select($inbound.port == $port and (($inbound.protocol == "trojan" and $kind == "trojan" and $security == "tls") or
+          ($inbound.protocol == "socks" and (($kind == "socks" and $security == "none") or ($kind == "socks-tls" and $security == "tls")))))
+        | [$inbound | user_field as $field | .settings[$field][]
+           | user_name as $member | select(($disabled | index($member)) == null and ($kind == "trojan" or $member == $user))
+           | (.password // .pass) | strings | select(test("^([A-Za-z0-9_-]{32}|[A-Za-z0-9_-]{43})$"))]
+        | select(length > 0)
+    ' --arg tag "$tag" --arg user "$user" --arg kind "$kind" --argjson port "$port" "$STATE" > "$WORK/wizard-receipt-keys.json" ||
+        die '联通验证凭据与落地节点的协议、端口或启用用户不匹配'
+}
+
+wizard_import_probe_receipt() {
+    local tag=${1:-} proof=${2:-} payload timestamp signature now fingerprint facts key_file
+    local wg_pattern='^xrayctl-check://wireguard/([A-Za-z0-9_-]{43})\?exit=([A-Za-z0-9_-]{43})&slot=([1-9][0-9]{0,2})&port=([1-9][0-9]{0,4})$'
+    local tcp_pattern='^xrayctl-check://(trojan|socks|socks-tls)/(\[[A-Fa-f0-9:.]+\]|[A-Za-z0-9.-]+):([1-9][0-9]{0,4})\?user=(-|[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})$'
+    (( $# == 2 )) || usage_error '用法：wizard verify TAG RECEIPT'
+    require_tag "$tag"
+    [[ $proof =~ ^(.+)\&time=([1-9][0-9]{9})\&mac=([a-f0-9]{64})$ ]] || die '请输入线路机测试通过后生成的联通验证凭据'
+    payload=${BASH_REMATCH[1]} timestamp=${BASH_REMATCH[2]} signature=${BASH_REMATCH[3]}
+    need python3
+    now=$(date +%s) || return 1
+    (( timestamp >= now - 300 && timestamp <= now + 60 )) || die '联通验证凭据已过期或时间不同步，请在线路机重新测试'
+    ensure_no_drift
+    fingerprint=$(wizard_probe_fingerprint) || die '请先启动 Xray 服务'
+    facts=$(wizard_node_status "$tag") || return 1
+    if ! jq -e '.role == "exit" and .enabled and .route == "ready" and .pairing != "waiting"' <<< "$facts" >/dev/null; then
+        die '请先完成该落地节点的配置和配对'
+    fi
+    if [[ $payload =~ $wg_pattern ]]; then
+        wizard_wg_verify_receipt "$tag" "${BASH_REMATCH[@]:1:4}" || die '无法核对 WireGuard 对端'
+        key_file=$WORK/wizard-receipt-key
+    elif [[ $payload =~ $tcp_pattern ]]; then
+        wizard_tcp_verify_receipt "$tag" "${BASH_REMATCH[@]:1:4}" "$facts" || return 1
+        key_file=$WORK/wizard-receipt-keys.json
+    else
+        die '这条凭据的落地链路类型无效'
+    fi
+    wizard_probe_hmac "$key_file" "${proof%&mac=*}" "$signature" || die '联通验证凭据校验失败'
+    wizard_record_probe "$tag" "$fingerprint" || die '无法保存联通结果，请重新检查配置状态'
+    printf '联通正常。已验证线路机的实际转发测试。\n'
 }
 
 node_edit() {
@@ -2339,6 +2862,138 @@ node_edit() {
     ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host"
 }
 
+wizard_check_node_tls() {
+    local tag=$1 host=$2 cert=$3 cert_dir chain public_key private_public
+    deployment_domain_valid "$host" || die 'TLS 节点需要完整域名，请填写对外连接地址'
+    need openssl
+    if [[ -n $cert ]]; then
+        require_tag "$cert"
+        cert_dir=$CONF_DIR/certs/$cert
+        chain=$cert_dir/fullchain.pem
+        [[ -r $chain && -r $cert_dir/privkey.pem ]] || die '找不到证书或私钥，请先导入证书'
+        deployment_certificate_matches "$chain" "$host" || die '证书已过期或不匹配该域名'
+        public_key=$(openssl x509 -in "$chain" -noout -pubkey) || return 1
+        private_public=$(openssl pkey -in "$cert_dir/privkey.pem" -passin pass: -pubout) || return 1
+        [[ $public_key == "$private_public" ]] || die '证书和私钥不匹配'
+    else
+        while IFS= read -r chain; do
+            if [[ -f $chain ]] && deployment_certificate_matches "$chain" "$host"; then return 0; fi
+        done < <(node_jq 'node($tag).streamSettings.tlsSettings.certificates[]? | .certificateFile // empty' -r \
+            --arg tag "$tag" "$STATE")
+        die '当前证书已过期或不匹配该域名，请同时选择匹配的证书'
+    fi
+}
+
+wizard_configure_command() {
+    local operation=${1:-} tag port= host= cert= source= outbound= security effective_host inbound listen protocol reply
+    local -a operands=()
+    local -A options=()
+    [[ $# -gt 0 ]] || usage_error '用法：wizard node|relay|route|exit-source ...'
+    shift
+    lock_manager
+    case "$operation" in
+        node)
+            parse_options '--port --host --cert' '' "$@"
+            [[ ${#operands[@]} == 1 && ${#options[@]} -gt 0 ]] ||
+                usage_error '用法：wizard node TAG [--port PORT] [--host HOST] [--cert NAME]'
+            tag=${operands[0]}
+            require_tag "$tag"
+            if [[ ${options[--port]+set} ]]; then
+                require_port "${options[--port]}"
+                port=${options[--port]}
+            fi
+            if [[ ${options[--host]+set} ]]; then
+                host=${options[--host]}
+                wireguard_host_valid "$host" || die '请输入可用的连接 IP 或域名'
+            fi
+            if [[ ${options[--cert]+set} ]]; then
+                cert=${options[--cert]}
+                require_tag "$cert"
+            fi
+            if [[ -n $cert || -n $host ]]; then
+                security=$(node_jq 'node($tag).streamSettings.security // "none"' -r --arg tag "$tag" "$STATE") || return 1
+                if [[ $security == tls ]]; then
+                    effective_host=$(node_jq '.advertise[$tag] // ""' -r --arg tag "$tag" "$STATE") || return 1
+                    wizard_check_node_tls "$tag" "${host:-$effective_host}" "$cert" || return 1
+                elif [[ -n $cert ]]; then
+                    die '证书仅适用于 TLS 节点'
+                fi
+            fi
+            change_state node_mutate '
+                (.config.inbounds | tag_index($tag)) as $index
+                | if $port != "" then .config.inbounds[$index].port = ($port | tonumber) else . end
+                | if $host != "" then .advertise[$tag] = $host else . end
+                | if $cert != "" then .config.inbounds[$index].streamSettings.tlsSettings.certificates |=
+                    (if length > 1 then error("此节点有多份证书，请在节点配置中编辑")
+                     else [((.[0] // {}) | del(.certificate, .key) |
+                       .certificateFile = ($cert + "/fullchain.pem") | .keyFile = ($cert + "/privkey.pem"))] end)
+                  else . end
+            ' --arg tag "$tag" --arg port "$port" --arg host "$host" --arg cert "${cert:+$CONF_DIR/certs/$cert}"
+            ;;
+        relay)
+            parse_options '--exit-link' '' "$@"
+            [[ ${#operands[@]} == 1 && -n ${options[--exit-link]-} ]] || usage_error '用法：wizard relay TAG --exit-link FILE'
+            tag=${operands[0]}
+            require_tag "$tag"
+            outbound=$(wizard_upstream_tag "$tag") || return 1
+            node_jq "$WIZARD_ROUTING_FILTERS"'
+                if node($tag).protocol == "wireguard" then error("WireGuard 落地节点不能作为线路机入站")
+                else wizard_default_routes($tag) | true end
+            ' --arg tag "$tag" "$STATE" >/dev/null || return 1
+            source=${options[--exit-link]}
+            deployment_read_upstream "$source" > "$WORK/wizard-upstream.json" || return 1
+            change_state node_mutate "$WIZARD_ROUTING_FILTERS"'
+                if node($tag).protocol == "wireguard" then error("WireGuard 落地节点不能作为线路机入站")
+                else wizard_relay_outbound($tag; $base; $upstream[0]) end
+            ' --arg tag "$tag" --arg base "$outbound" --slurpfile upstream "$WORK/wizard-upstream.json" || return 1
+            if jq -e '.protocol == "wireguard"' "$WORK/wizard-upstream.json" >/dev/null; then
+                if outbound=$(node_jq '.wizard_upstreams[$tag]' -r --arg tag "$tag" "$STATE") &&
+                   reply=$(wireguard_export_reply "$outbound"); then
+                    printf 'WireGuard 线路机回传链接。请在落地机登记。\n%s\n' "$reply"
+                else
+                    print_error '上游已保存，可从配置向导重新导出线路机回传链接'
+                fi
+            fi
+            ;;
+        route)
+            [[ $# == 2 ]] || usage_error '用法：wizard route TAG OUTBOUND'
+            require_tag "$1"
+            require_tag "$2"
+            change_state node_mutate "$WIZARD_ROUTING_FILTERS"'
+                node($tag) as $inbound
+                | (.config.outbounds | .[tag_index($outbound)]) as $target
+                | if ($target.protocol | IN("blackhole", "dns", "loopback")) then error("请选择可转发流量的出站")
+                  elif $target.protocol == "freedom" and ($target | wizard_builtin_type("freedom") | not)
+                    then error("此出站包含自定义转发或代理链，请在路由菜单检查")
+                  elif $inbound.protocol == "wireguard" and $target.protocol != "freedom"
+                    then error("WireGuard 落地节点应使用直连出站")
+                  else wizard_set_route($tag; $outbound)
+                    | .wizard_roles[$tag] = (if $inbound.protocol == "wireguard" then "exit"
+                        elif $target.protocol == "freedom" then "standalone" else "relay" end)
+                    | if (.wizard_upstreams[$tag] // $outbound) != $outbound then del(.wizard_upstreams[$tag]) else . end
+                  end
+            ' --arg tag "$1" --arg outbound "$2"
+            ;;
+        exit-source)
+            [[ $# == 2 ]] || usage_error '用法：wizard exit-source TAG IP/CIDR'
+            tag=$1
+            require_tag "$tag"
+            inbound=$(node_jq 'node($tag) | [.listen // "0.0.0.0", .protocol, .streamSettings.security // "none"] | @tsv' \
+                -r --arg tag "$tag" "$STATE") || return 1
+            IFS=$'\t' read -r listen protocol security <<< "$inbound"
+            case "$protocol/$security" in
+                trojan/tls|socks/none) ;;
+                socks/tls) protocol=socks-tls ;;
+                *) die '来源限制向导适用于 Trojan + TLS、SOCKS5 + TLS 或加密隧道中的 SOCKS5 落地机' ;;
+            esac
+            source=$(exit_allowed_source "$listen" "$2" "$protocol") || return 1
+            change_state node_mutate "$WIZARD_ROUTING_FILTERS"'wizard_set_exit_source($tag; $source)' \
+                --arg tag "$tag" --arg source "$source"
+            ;;
+        *) usage_error '用法：wizard node|relay|route|exit-source ...' ;;
+    esac
+}
+
 node_toggle_or_delete() {
     local operation=$1
     shift
@@ -2347,7 +3002,8 @@ node_toggle_or_delete() {
     change_state node_mutate '
         (.config.inbounds | tag_index($tag)) as $index
         | if $operation == "delete" then
-            del(.config.inbounds[$index], .disabled_users[$tag], .advertise[$tag])
+            del(.config.inbounds[$index], .disabled_users[$tag], .advertise[$tag],
+                .wizard_roles[$tag], .wizard_upstreams[$tag])
             | .disabled_nodes -= [$tag]
           elif $operation == "enable" then .disabled_nodes -= [$tag]
           elif (.disabled_nodes | index($tag)) == null then .disabled_nodes += [$tag]
@@ -2639,7 +3295,7 @@ show_help() {
 用法：bash xrayctl.sh [命令 [参数]]
 
   内核部署     install update uninstall
-  角色初始化   init
+  角色与向导   init wizard
   节点与用户   add list info edit delete enable disable user url qr
   配置与网络   outbound route dns config cert firewall wireguard
   服务与日志   start stop restart status test log
@@ -2652,6 +3308,28 @@ show_help() {
 HELP
             ;;
         install) printf '用法：bash xrayctl.sh install --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
+        wizard)
+            cat <<'HELP'
+用法：bash xrayctl.sh wizard host
+用法：bash xrayctl.sh wizard nodes
+用法：bash xrayctl.sh wizard inspect TAG
+用法：bash xrayctl.sh wizard create {standalone|relay|exit} TAG [init 选项]
+用法：bash xrayctl.sh wizard node TAG [--port PORT] [--host HOST] [--cert NAME]
+用法：bash xrayctl.sh wizard relay TAG --exit-link FILE
+用法：bash xrayctl.sh wizard route TAG OUTBOUND
+用法：bash xrayctl.sh wizard exit-source TAG IP[/CIDR]
+用法：bash xrayctl.sh wizard probe TAG [测试 URL]
+用法：bash xrayctl.sh wizard verify TAG RECEIPT
+用法：bash xrayctl.sh wizard recover
+用法：bash xrayctl.sh wizard repair [--version TAG] [--archive ZIP --sha256 HEX]
+
+菜单 9 根据现有配置推荐下一步。create 可在已管理的 Xray 上增设节点，init 用于初始配置。
+create relay 可先创建客户端入口，导入落地机链接前会阻断该节点的流量。
+probe 从本机通过选中的入站请求 HTTP(S) 地址，默认 https://example.com/。
+verify 在线路机测试成功后，导入属于本落地节点的联通验证凭据。
+repair 补齐已管理实例的缺失文件，缺少内核或 Geo 数据时需要固定版本。
+HELP
+            ;;
         update) printf '用法：bash xrayctl.sh update {core|geo} --version TAG [--archive ZIP] [--sha256 HEX]\n' ;;
         uninstall) printf '用法：bash xrayctl.sh uninstall --yes\n' ;;
         init)
@@ -2660,29 +3338,34 @@ HELP
 用法：bash xrayctl.sh init relay TAG {--upstream FILE|--exit-link FILE|--wireguard-link FILE} [add 选项]
 用法：bash xrayctl.sh init exit TAG --listen IP --source IP/CIDR [--cert NAME --domain DOMAIN] [--port PORT] [--user USER]
 用法：bash xrayctl.sh init exit TAG --socks-tls --listen IP --source IP/CIDR --cert NAME --domain DOMAIN [--port PORT] [--user USER]
-用法：bash xrayctl.sh init exit TAG --wireguard [--wireguard-peer-key KEY] [--listen IP] [--port PORT]
+用法：bash xrayctl.sh init exit TAG --wireguard [--host HOST] [--listen IP] [--port PORT]
+     [--wireguard-peer-link LINK | --wireguard-peer-key KEY]
 
 安装内核后，在初始配置上任选一种模板。
 standalone 创建入站，沿用默认直连出站。add 选项见 help add。
 relay 创建入站和上游出站，只将该入站的流量发往上游。
       --upstream 接受权限不宽于 600 的原生出站 JSON，普通 SOCKS 上游须经加密隧道。
       --exit-link 读取权限不宽于 600 的落地机链接文件，可用 SOCKS5 + TLS、Trojan + TLS、私网 SOCKS5 或 WireGuard 链接。
-      --wireguard-link 读取落地机配对链接文件，使用本机 wireguard key 生成的密钥。
+      --wireguard-link 读取落地机 WireGuard 链接文件。使用待配对链接时会自动生成或沿用本机密钥，
+      部署成功后用 wireguard relay-link upstream 取回传链接，到落地机执行 wireguard peer add TAG LINK。
 exit 提供证书名和域名时创建 Trojan TLS，默认 TCP 443。
      --socks-tls 使用 Xray 加密 SOCKS5 的 TCP 连接，默认 TCP 443，需要域名及线路机信任的匹配证书。
      普通 SOCKS5 模板默认 TCP 1080。账号密码和流量由已有 VPN 或加密隧道保护。
      可先用 wireguard system 配对系统 VPN，再用隧道 IP 配置 --listen 和 --source。
      上述 TCP 模板使用 --source 限制来源。可用 firewall apply 同时限制主机 TCP 连接。
-     --wireguard 创建原生 WireGuard 入站，默认 0.0.0.0、UDP 51820。可以同时指定首个对端的公钥，
-     或部署后通过 wireguard peer add 添加。单独传入 --wireguard-peer-key 也会选择 WireGuard 模板。
+     --wireguard 创建原生 WireGuard 入站，默认 0.0.0.0、UDP 51820。
+     --host 保存线路机可访问的落地机地址，供 wireguard invite TAG 使用。
+     可提前填入 wireguard relay-link 导出的未绑定链接或对端公钥，也可在部署后登记线路机回传链接。
 HELP
             ;;
         wireguard)
             cat <<'HELP'
 用法：bash xrayctl.sh wireguard key
+用法：bash xrayctl.sh wireguard relay-link [OUTBOUND]
 用法：bash xrayctl.sh wireguard list
+用法：bash xrayctl.sh wireguard invite TAG [HOST]
 用法：bash xrayctl.sh wireguard peer list TAG
-用法：bash xrayctl.sh wireguard peer add TAG PEER_KEY
+用法：bash xrayctl.sh wireguard peer add TAG {PEER_KEY|RELAY_LINK}
 用法：bash xrayctl.sh wireguard peer remove TAG PEER_KEY --yes
 用法：bash xrayctl.sh wireguard {link|profile} TAG HOST [PEER_KEY]
 用法：bash xrayctl.sh wireguard system key
@@ -2690,8 +3373,9 @@ HELP
 用法：bash xrayctl.sh wireguard system connect LINK
 用法：bash xrayctl.sh wireguard system status
 
-key 在本机生成或查看 xrayctl 线路机公钥，可在安装 Xray 前运行。其他 WireGuard 客户端使用各自应用生成的公钥。
-list 查看 WireGuard 入站和出站。peer 管理落地节点的对端，添加时分配独立的 IPv4 和 IPv6 隧道地址。
+key 在本机生成或查看 xrayctl 线路机公钥。relay-link 可在安装 Xray 前导出线路机的未绑定配对链接。
+invite 导出落地机待配对链接，供线路机 init relay 导入。随后在线路机用 relay-link upstream 导出回传链接，
+在落地机用 peer add 登记。list 查看 WireGuard 入站和出站，每个对端使用独立的 IPv4 和 IPv6 隧道地址。
 HOST 为对端可访问的落地机 IPv4、IPv6 或域名。同一节点有多个对端时，导出须指定对端公钥。
 link 导出的配对链接供 xrayctl 线路机使用。profile 导出标准 WireGuard 配置模板，私钥在对应客户端本机填写。
 system 由 Linux 创建可供 SOCKS5 监听的 WireGuard 接口，可在安装 Xray 前使用。线路机运行 key，
@@ -3031,14 +3715,14 @@ menu_tls_transport() {
 }
 
 menu_add_protocol() {
-    local protocol=$1 security=${2:-tls} preset=${3:-} name port address cert domain host answer target result
+    local protocol=$1 security=${2:-tls} preset=${3:-} name port address cert domain= host= answer target result
     local -a args transport_args=()
     menu_screen '节点设置'
     menu_read '节点名：' name || return 1
     menu_read '端口 [443]：' port || return 1
     menu_read '监听地址 [127.0.0.1]：' address || return 1
     address=${address:-127.0.0.1}
-    args=(add "$name" --protocol "$protocol" --port "${port:-443}" --listen "$address")
+    args=(--protocol "$protocol" --port "${port:-443}" --listen "$address")
     case "$protocol/$security" in
         vless/reality)
             menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
@@ -3055,6 +3739,7 @@ menu_add_protocol() {
                 [[ $answer != yes ]] || args+=(--allow-cleartext)
             fi
             menu_read '用于生成链接的地址（可留空）：' host || return 1
+            if [[ -z $host ]] && ip_is_loopback "$address"; then host=$address; fi
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         *)
@@ -3070,7 +3755,7 @@ menu_add_protocol() {
     esac
     menu_confirm '确认创建？[yes/N]：' answer || return 1
     if [[ $answer == yes ]]; then
-        menu_execute '创建节点' "${args[@]}"
+        menu_deploy_wizard add "$name" "$protocol" "${host:-$domain}" "${args[@]}"
     fi
 }
 
@@ -3089,7 +3774,7 @@ menu_add() {
 menu_empty_list() {
     local subject=$1 context=$2 classifier=个 deployment=no choice
     case $subject in
-        落地机) classifier=台 ;;
+        落地机|落地节点的对端) classifier=台 ;;
         路由规则) classifier=条 ;;
         证书|备份) classifier=份 ;;
     esac
@@ -3102,7 +3787,7 @@ menu_empty_list() {
     fi
     if [[ $context == fresh || $subject == 节点 ]]; then
         deployment=yes
-        menu_item 9 一键部署
+        menu_item 9 配置向导
     fi
     menu_rule
     menu_item 0 返回
@@ -3116,9 +3801,140 @@ menu_empty_list() {
     return 1
 }
 
+menu_list_rows() {
+    local subject=$1 headers filter input=''
+    case $subject in
+        节点)
+            headers='["节点", "协议", "监听地址", "端口", "状态"]'
+            filter='.[] | [.tag, .protocol, .listen, .port, (.enabled | status)]'
+            ;;
+        用户)
+            headers='["用户", "状态"]'
+            filter='.[] | [.user, (.enabled | status)]'
+            ;;
+        落地机|出站)
+            headers='["出站", "协议", "传输", "安全", "目标地址"]'
+            filter='.[] | [.tag, .protocol, .streamSettings.network, .streamSettings.security,
+                ([((.settings, .settings.servers?[]?, .settings.vnext?[]?) | endpoint), peer_endpoints]
+                 | join(", "))]'
+            ;;
+        路由规则)
+            headers='["序号", "目标", "匹配条件"]'
+            filter='.[] | [.index, (.rule.outboundTag // (.rule.balancerTag | strings | "负载均衡 " + .) // null),
+                (.rule | del(.type, .outboundTag, .balancerTag) | detail)]'
+            ;;
+        证书)
+            headers='["证书", "主体", "到期时间"]'
+            input=-Rs
+            # cert list prints the name followed by OpenSSL's subject and expiry lines.
+            filter='(split("\n") | .[:-1]) as $lines | range(0; $lines | length; 3) as $i
+                | [$lines[$i], ($lines[$i + 1] | ltrimstr("subject=")),
+                   ($lines[$i + 2] | ltrimstr("notAfter="))]'
+            ;;
+        备份)
+            headers='["备份编号"]'
+            input=-Rs
+            filter='split("\n") | .[:-1][] | [.]'
+            ;;
+        'WireGuard 节点与出站')
+            headers='["方向", "名称", "状态", "地址"]'
+            filter='.[] | if .direction == "inbound" then ["入站", .tag, (.enabled | status),
+                    ({address: (.listen // "0.0.0.0"), port} | endpoint)]
+                else ["出站", .tag, (if .default then "默认" else "—" end),
+                    ([peer_endpoints] | join(", "))] end'
+            ;;
+        落地节点的对端)
+            headers='["序号", "对端公钥", "允许的 IP"]'
+            filter='.[] | [.slot, .publicKey, ((.allowedIPs // []) | join(", "))]'
+            ;;
+    esac
+    jq -r ${input:+"$input"} --argjson headers "$headers" '
+        def status: if . then "启用" else "禁用" end;
+        def endpoint:
+            objects | select(.address | type == "string") | .address as $address
+            | if .port == null then $address
+              elif ($address | contains(":")) then "[\($address)]:\(.port)"
+              else "\($address):\(.port)" end;
+        def peer_endpoints: .settings.peers?[]? | objects | .endpoint | strings;
+        def detail:
+            if type == "object" then to_entries | map("\(.key)=\(.value | detail)") | join("; ")
+            elif type == "array" then map(detail) | join(", ")
+            else tostring end;
+        ($headers, ('"$filter"'))
+        | map(if . == null or . == "" then "—" else tostring | gsub("[[:cntrl:]]"; "?") end)
+        | join("\t")
+    '
+}
+
+menu_list_table() {
+    local subject=$1 table row cell width total separator= i line more probe=中
+    local -a rows cells headers widths minimum remaining
+    local menu_reset=
+    if (( ${#probe} != 1 )); then local -x LC_ALL=C.UTF-8 2>/dev/null; fi
+    table=$(menu_list_rows "$subject") || return 1
+    mapfile -t rows <<< "$table"
+    IFS=$'\t' read -r -a headers <<< "${rows[0]}"
+    for i in "${!headers[@]}"; do
+        minimum[i]=$(printf '%s' "${headers[i]}" | wc -L)
+        widths[i]=${minimum[i]}
+    done
+    for row in "${rows[@]:1}"; do
+        IFS=$'\t' read -r -a cells <<< "$row"
+        for i in "${!cells[@]}"; do
+            cell=${cells[i]}
+            width=${#cell}
+            if [[ $cell == *[^\ -~]* ]]; then width=$(printf '%s' "$cell" | wc -L); fi
+            if (( width > widths[i] )); then widths[i]=$width; fi
+        done
+    done
+    total=$(( (${#headers[@]} - 1) * 3 ))
+    for width in "${widths[@]}"; do total=$((total + width)); done
+    for (( i=${#headers[@]}-1; i>=0 && total>${menu_columns:-80}; i-- )); do
+        width=$((widths[i] - total + ${menu_columns:-80}))
+        if (( width < minimum[i] )); then width=${minimum[i]}; fi
+        total=$((total - widths[i] + width))
+        widths[i]=$width
+    done
+    for width in "${widths[@]}"; do
+        printf -v cell '%*s' "$width" ''
+        separator+=${separator:+─┼─}${cell// /─}
+    done
+    for row in "${rows[@]}"; do
+        IFS=$'\t' read -r -a cells <<< "$row"
+        remaining=()
+        for i in "${!cells[@]}"; do
+            cell=${cells[i]}
+            if (( ${#cell} * 2 > widths[i] )); then
+                cell=$(menu_columns=${widths[i]} menu_text "$cell" 0 '')
+            fi
+            remaining[i]=$cell
+        done
+        more=yes
+        while [[ $more == yes ]]; do
+            more=no
+            for i in "${!remaining[@]}"; do
+                line=${remaining[i]%%$'\n'*}
+                case ${remaining[i]} in
+                    *$'\n'*) remaining[i]=${remaining[i]#*$'\n'}; more=yes ;;
+                    *) remaining[i]= ;;
+                esac
+                if (( i == ${#remaining[@]} - 1 )); then
+                    printf '%s\n' "$line"
+                else
+                    width=${#line}
+                    if [[ $line == *[^\ -~]* ]]; then width=$(printf '%s' "$line" | wc -L); fi
+                    printf '%s%*s │ ' "$line" "$((widths[i] - width))" ''
+                fi
+            done
+        done
+        if [[ -n $separator ]]; then printf '%s\n' "$separator"; separator=; fi
+    done
+}
+
 menu_show_result() {
-    local title=$1 status=$2 action=$3 term_rows term_cols available offset index used width height choice page=0 line
-    local -a lines=() starts=(0)
+    local title=$1 status=$2 action=$3 term_rows term_cols available offset index used width height choice line
+    local page=0 direction=1 first=0 start end previous next pair_tag=${5:-}
+    local -a lines=() boundaries=(0)
     if [[ $action == qr ]]; then
         mapfile -t lines < "$menu_output"
     else
@@ -3126,6 +3942,10 @@ menu_show_result() {
             LC_ALL=C tr -d '\000-\010\013-\037\177')
     fi
     rm -f -- "$menu_output"
+    if [[ ${4:-} == last ]]; then
+        direction=-1
+        boundaries[0]=${#lines[@]}
+    fi
     while :; do
         read -r term_rows term_cols < <(stty size 2>/dev/null) || true
         if [[ ! $term_rows =~ ^[1-9][0-9]*$ ]]; then term_rows=24; fi
@@ -3134,12 +3954,23 @@ menu_show_result() {
         menu_screen "$title"
         if (( status )); then
             printf '%s执行失败（退出码 %d）%s\n\n' "$menu_bad" "$status" "$menu_reset"
+            available=$((available > 2 ? available - 2 : 1))
         elif (( ${#lines[@]} == 0 )); then
             printf '%s操作完成%s\n\n' "$menu_ok" "$menu_reset"
         fi
-        offset=${starts[page]}
+        offset=${boundaries[page]}
+        if [[ $action == table && $status == 0 ]]; then
+            printf '%s\n' "${lines[@]:0:2}"
+            first=2
+            if (( offset < first )); then offset=$first; fi
+            width=$(printf '%s' "${lines[1]}" | wc -L)
+            height=$((width > 0 ? 2 * ((width + term_cols - 1) / term_cols) : 2))
+            available=$((available > height ? available - height : 1))
+        fi
         used=0
-        for (( index=offset; index<${#lines[@]}; index++ )); do
+        index=$offset
+        if (( direction < 0 )); then index=$((index - 1)); fi
+        for (( ; index >= first && index < ${#lines[@]}; index += direction )); do
             line=${lines[index]}
             if [[ $action == qr ]]; then
                 width=$(printf '%s\n' "$line" | sed -E $'s/\x1b\\[[0-9;]*m//g' | wc -L)
@@ -3148,24 +3979,48 @@ menu_show_result() {
             fi
             height=$((width > 0 ? (width + term_cols - 1) / term_cols : 1))
             if (( used > 0 && used + height > available )); then break; fi
-            printf '%s\n' "$line"
             used=$((used + height))
         done
+        if (( direction > 0 )); then
+            start=$offset end=$index
+            previous=$((page > 0)) next=$((end < ${#lines[@]}))
+        else
+            start=$((index + 1)) end=$offset
+            previous=$((start > first)) next=$((page > 0))
+        fi
+        if (( end > start )); then printf '%s\n' "${lines[@]:start:end-start}"; fi
         printf '\n  [0] 返回'
-        if (( page > 0 )); then printf '  [p] 上一页'; fi
-        if (( index < ${#lines[@]} )); then printf '  [n] 下一页'; fi
+        if (( previous )); then printf '  [p] 上一页'; fi
+        if (( next )); then printf '  [n] 下一页'; fi
+        if [[ -n $pair_tag ]]; then printf '  [a] 登记线路机'; fi
         printf '\n'
         menu_read 'xrayctl>' choice || return 1
         case "$choice" in
             ''|0|00|０|q|exit|quit) return 0 ;;
-            n) if (( index < ${#lines[@]} )); then page=$((page + 1)); starts[page]=$index; fi ;;
-            p) if (( page )); then page=$((page - 1)); fi ;;
+            a|A)
+                if [[ -n $pair_tag ]]; then
+                    menu_pair_wireguard "$pair_tag"
+                    return
+                fi
+                ;;
+            n)
+                if (( next )); then
+                    page=$((page + direction))
+                    if (( direction > 0 )); then boundaries[page]=$end; fi
+                fi
+                ;;
+            p)
+                if (( previous )); then
+                    page=$((page - direction))
+                    if (( direction < 0 )); then boundaries[page]=$start; fi
+                fi
+                ;;
         esac
     done
 }
 
 menu_execute() {
-    local title=$1 action status=0 arg term_rows term_cols plain_output list_subject= next_step=
+    local title=$1 action status=0 arg term_rows term_cols plain_output list_subject= next_step= result_page=first
     shift
     action=$(command_name "$1")
     case "$action/${2-}/${3-}/$#" in
@@ -3173,18 +4028,36 @@ menu_execute() {
         list///1) list_subject=节点 ;;
         user/list/*/3) if (require_tag "$3") 2>/dev/null; then list_subject=用户; fi ;;
         outbound/list/upstream/3) list_subject=落地机 ;;
+        outbound/list/*/3) if (require_tag "$3") 2>/dev/null; then list_subject=出站; fi ;;
         outbound/list//2) list_subject=出站 ;;
         route/list//2) list_subject=路由规则 ;;
         cert/list//2) list_subject=证书 ;;
         backups///1) list_subject=备份 ;;
         wireguard/list//2) list_subject='WireGuard 节点与出站' ;;
-        wireguard/key//2) next_step='复制上面的公钥。首次部署时在落地机选 9 → 3 → 3，向现有节点添加时选 1 → 3。' ;;
-        wireguard/peer/add/5) next_step='为这个对端选择 1 → 5 导出 xrayctl 配对链接，或选 1 → 6 导出标准 WireGuard 配置模板。' ;;
+        wireguard/peer/list/4) if (require_tag "$4") 2>/dev/null; then list_subject='落地节点的对端'; fi ;;
+        wireguard/key//2) next_step='可在落地机用 1 → 3 登记此公钥。' ;;
+        wireguard/peer/add/5)
+            if [[ $5 == wireguard://*@* ]]; then
+                next_step='WireGuard 配对已完成，可以使用线路机生成的客户端连接链接。'
+            else
+                next_step='为这个对端选择 1 → 5 导出 xrayctl 配对链接，或选 1 → 6 导出标准 WireGuard 配置模板。'
+            fi
+            ;;
         wireguard/link/*/4|wireguard/link/*/5) next_step='复制上面的 wireguard:// 配对链接，在线路机选 9 → 2，选好入站协议后粘贴。' ;;
+        wireguard/invite/*/3|wireguard/invite/*/4) next_step='在线路机从 9 → 2 导入待配对链接，再回落地机用 1 → 3 登记回传链接。' ;;
+        wireguard/relay-link//2) next_step='可在部署落地机时填入此线路机配对链接。' ;;
+        wireguard/relay-link/*/3) next_step='在落地机用 1 → 3 登记此线路机回传链接。' ;;
+        wizard/probe/*/3|wizard/probe/*/4|wizard/relay/*/5) result_page=last ;;
         wireguard/profile/*/4|wireguard/profile/*/5) next_step='在对应设备的 WireGuard 客户端填入这些参数，PrivateKey 使用该设备自己的私钥。' ;;
         wireguard/system/key/3) next_step='复制上面的系统 WireGuard 公钥，在落地机选 1 → 8 → 2。' ;;
-        wireguard/system/listen/5|wireguard/system/listen/6) next_step='在线路机从 1 → 8 → 3 粘贴系统配对链接。两端通过隧道互通后，在落地机选 9 → 3 → 2 → 2。' ;;
-        wireguard/system/connect/4) next_step='确认隧道 IP 能互通后，在落地机选 9 → 3 → 2 → 2。' ;;
+        wireguard/system/listen/5|wireguard/system/listen/6)
+            result_page=last
+            next_step='在线路机从 1 → 8 → 3 粘贴系统配对链接。两端通过隧道互通后，在落地机选 9 → 3 → 2 → 2。'
+            ;;
+        wireguard/system/connect/4)
+            result_page=last
+            next_step='确认隧道 IP 能互通后，在落地机选 9 → 3 → 2 → 2。'
+            ;;
     esac
     if [[ -n $list_subject ]]; then
         title="列出$list_subject"
@@ -3199,7 +4072,7 @@ menu_execute() {
                 if [[ -z $plain_output || $plain_output == '[]' ]]; then
                     menu_empty_list "$list_subject" managed
                 else
-                    printf '%s\n' "$plain_output"
+                    menu_list_table "$list_subject" <<< "$plain_output"
                 fi
             fi
         elif "$BASH" "$SCRIPT_PATH" "$@" && [[ -n $next_step ]]; then
@@ -3227,19 +4100,50 @@ menu_execute() {
     fi
     menu_screen "$title"
     printf '正在执行…\n'
-    NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null > "$menu_output" 2>&1 || status=$?
-    if (( status == 0 )) && [[ -n $next_step ]]; then
-        printf '\n%s\n' "$next_step" >> "$menu_output"
-    fi
-    if [[ -n $list_subject && $status == 0 ]]; then
-        plain_output=$(<"$menu_output")
-        if [[ -z $plain_output || $plain_output == '[]' ]]; then
-            rm -f -- "$menu_output"
+    if [[ -n $list_subject ]]; then
+        plain_output=$(NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null 2> "$menu_output.stderr") || status=$?
+        if (( status == 0 )) && [[ ( -z $plain_output || $plain_output == '[]' ) && ! -s $menu_output.stderr ]]; then
+            rm -f -- "$menu_output.stderr"
             menu_empty_list "$list_subject" managed
             return
         fi
+        if (( status == 0 )); then
+            if menu_list_table "$list_subject" <<< "$plain_output" > "$menu_output" 2>&1; then
+                action=table
+            else
+                status=$?
+            fi
+        else
+            if [[ -n $plain_output ]]; then printf '%s\n' "$plain_output"; fi > "$menu_output"
+        fi
+        cat -- "$menu_output.stderr" >> "$menu_output"
+        rm -f -- "$menu_output.stderr"
+    elif [[ $result_page == last && $action == wireguard && ${3-} == listen ]]; then
+        plain_output=$(NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null 2> "$menu_output") || status=$?
+        if (( status == 0 )); then printf '\n%s\n' "$next_step" >> "$menu_output"; fi
+        if [[ -n $plain_output ]]; then printf '%s\n' "$plain_output" >> "$menu_output"; fi
+    else
+        NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null > "$menu_output" 2>&1 || status=$?
+        if (( status == 0 )) && [[ -n $next_step ]]; then
+            printf '\n%s\n' "$next_step" >> "$menu_output"
+        fi
     fi
-    menu_show_result "$title" "$status" "$action"
+    menu_show_result "$title" "$status" "$action" "$result_page"
+}
+
+menu_pair_wireguard() {
+    local tag=$1 link wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
+    menu_screen '登记线路机'
+    while IFS= menu_read '线路机回传链接（留空稍后登记）：' link; do
+        [[ -n $link ]] || return 0
+        if wireguard_parse_link "$link"; then
+            menu_wizard_change "仅为落地节点 $tag 登记线路机，使用隧道地址编号 $wireguard_slot。Xray 可能短暂重启。" \
+                wireguard peer add "$tag" "$link"
+            return
+        fi
+        print_error '请输入线路机部署完成后显示的 WireGuard 回传链接。'
+    done
+    return 1
 }
 
 menu_run_input() {
@@ -3315,10 +4219,14 @@ menu_show_page() {
 
 # Entries specify the label, action, optional prompt, confirmation, and description.
 menu_page() {
-    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer nodes notice= guide=
+    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer nodes notice= guide= step=no
     local parent_path=${menu_path:-}
     local menu_path=${parent_path:+$parent_path / }$title
     shift 2
+    if [[ ${1:-} == --step ]]; then
+        step=yes
+        shift
+    fi
     if [[ ${1:-} == --guide ]]; then
         guide=$2
         shift 2
@@ -3330,11 +4238,12 @@ menu_page() {
         if [[ -n $notice ]]; then print_error "$notice"; notice=; fi
         menu_read 'xrayctl>' input || return 1
         choice=$input
+        if [[ $step == yes && -z $choice ]]; then choice=1; fi
         for digit in "${!fullwidth[@]}"; do
             choice=${choice//"${fullwidth[digit]}"/$digit}
         done
         case "$choice" in
-            0|00|exit|quit) return 0 ;;
+            0|00|exit|quit) if [[ $step == yes ]]; then return 2; else return 0; fi ;;
             '?') ;;
             [1-9]|0[1-9]|[1-9][0-9])
                 index=$((10#$choice - 1))
@@ -3345,7 +4254,10 @@ menu_page() {
                 IFS='|' read -r label action prompt confirm _ <<< "${items[index]}"
                 IFS=' ' read -r -a command_args <<< "$action"
                 if [[ ${command_args[0]} == menu_* ]]; then
-                    "${command_args[@]}" || return 1
+                    if ! "${command_args[@]}"; then
+                        [[ $step == yes ]] && menu_read '按 Enter 返回向导：' answer || return 1
+                    fi
+                    if [[ $step == yes ]]; then return 0; fi
                     continue
                 fi
                 if [[ $action == 'user list' ]]; then
@@ -3370,9 +4282,13 @@ menu_page() {
                     [[ $answer == yes ]] || continue
                 fi
                 menu_run_input "$label" "$arguments" "${command_args[@]}" || return 1
+                if [[ $step == yes ]]; then return 0; fi
                 ;;
             [0-9]*) notice='请选择菜单中的数字。' ;;
-            *) menu_run_input '命令结果' "$input" || return 1 ;;
+            *)
+                menu_run_input '命令结果' "$input" || return 1
+                if [[ $step == yes ]]; then return 0; fi
+                ;;
         esac
     done
 }
@@ -3410,7 +4326,7 @@ menu_outbounds() {
         '列出落地机|outbound list upstream' \
         '更换落地机|outbound edit upstream --json|落地出站 JSON 文件路径' \
         '删除落地机并阻断相关流量|outbound remove-upstream||yes' \
-        '部署本机为落地机|menu_deploy_protocol exit' \
+        '部署本机为落地机|menu_wizard_role exit' \
         '列出出站|outbound list' \
         '添加出站|outbound add|出站名与选项（--type direct、--type block 或 --json FILE）' \
         '编辑出站|outbound edit|出站名与选项（--type direct、--type block 或 --json FILE）' \
@@ -3622,12 +4538,41 @@ deployment_prepare_certificate() {
     fi
 }
 
+menu_deployed_connection() {
+    local name=$1 protocol=$2 host=$3 role=$4 link
+    if [[ $protocol == vmess ]]; then
+        printf 'VMess 客户端地址为 %s。用 bash xrayctl.sh info %s --show-secret 查看端口、UUID 和传输参数。\n' \
+            "$host" "$name"
+    elif link=$("$BASH" "$SCRIPT_PATH" url "$name" default); then
+        if [[ $role == exit ]]; then
+            printf '落地机连接链接。在线路机选 9 → 2，按提示粘贴。\n'
+        else
+            printf '客户端连接链接。请导入应用并妥善保管凭据。\n'
+        fi
+        printf '%s\n' "$link"
+    else
+        printf '如需设置连接地址，请在 2 → 4 使用 --host。可在 2 → 8 为用户 default 重新导出链接。\n' >&2
+    fi
+}
+
+menu_create_node() (
+    local name=$1 protocol=$2 host=$3
+    shift 3
+    if [[ -n ${menu_output:-} ]]; then
+        menu_screen '正在创建节点'
+        exec </dev/null > "$menu_output" 2>&1
+    fi
+    "$BASH" "$SCRIPT_PATH" add "$name" "$@" || return
+    menu_deployed_connection "$name" "$protocol" "$host" add
+)
+
 menu_deploy_role() (
     local role=$1 protocol=$2 security=${3:-tls} preset=${4:-} title default_name selection name port listen source= domain= version=
     local target host result
-    local cert_mode=none cert_name= email= cert_chain= cert_key= answer packages install_needed=no exit_link
+    local cert_mode=none cert_name= email= cert_chain= cert_key= answer packages install_needed=no exit_link= deferred_relay=no
     local upstream_protocol= upstream_host= upstream_port= upstream_user= upstream_password=
     local wireguard_relay_key= wireguard_exit_key= wireguard_endpoint= wireguard_host= wireguard_slot=
+    local pairing_link relay_link= wireguard_pending=no upstream_tag
     local socks_listen_prompt='本机系统 VPN 的隧道 IP（留空返回）：' socks_source_prompt='允许连接的线路机来源 IP 或 CIDR：' socks_default= wg_sources=
     local -a args package_list=() node_args=() transport_args=()
     case "$role" in
@@ -3639,12 +4584,12 @@ menu_deploy_role() (
     if [[ $protocol == socks-tls ]]; then title='SOCKS5 + TLS 落地机'; fi
     menu_screen "${title}一键部署"
     if [[ $protocol == wireguard ]]; then
-        printf '%s\n\n' '线路机在主菜单 1 → 7 生成或查看公钥。可现在登记首个对端，也可部署后在落地机从 1 → 3 添加。'
+        printf '%s\n\n' '先部署落地机。线路机导入落地机链接后会生成回传链接，用于完成配对。'
     elif [[ $role == exit && $protocol == socks ]]; then
         printf '%s\n' '可先用主菜单 1 → 8 在两台主机配对系统 WireGuard，再填写该 VPN 的隧道 IP。其他已有加密 VPN 也可使用。'
     elif [[ $protocol == socks-tls ]]; then
         printf '%s\n' 'Xray 使用 TLS 加密这段 SOCKS5 连接。请准备落地机域名、证书和线路机允许的来源 IP。'
-        printf '%s\n' '使用脚本的 WireGuard 配对时，在落地机选 9 → 3 → 3。已有 WireGuard 节点可用 1 → 5 导出配对链接。'
+        printf '%s\n' '使用原生 WireGuard 时，在落地机选 9 → 3 → 3。已有落地节点可用 1 → 9 导出待配对链接。'
         printf '%s\n\n' '在线路机选 9 → 2 → 2 并粘贴 wireguard:// 链接。SOCKS5 入口在线路机，流量通过 WireGuard 到落地机。'
     fi
     deployment_preflight || return 1
@@ -3660,26 +4605,35 @@ menu_deploy_role() (
 
     if [[ $role == relay ]]; then
         printf '%s\n' '粘贴落地机生成的连接链接。支持 SOCKS5 + TLS、Trojan + TLS、私网 SOCKS5 和 WireGuard。'
-        IFS= menu_read '落地机连接链接（输入不回显）：' -s exit_link || return 1
+        IFS= menu_read '落地机连接链接（输入不回显，留空稍后配置）：' -s exit_link || return 1
         printf '\n'
         if [[ $exit_link == wireguard://* ]]; then
-            wireguard_parse_link "$exit_link" || die '无效的 WireGuard 配对链接'
-            wireguard_require_relay_key "$wireguard_relay_key"
+            if wireguard_parse_invite "$exit_link"; then
+                wireguard_pending=yes
+            elif wireguard_parse_link "$exit_link"; then
+                wireguard_require_relay_key "$wireguard_relay_key"
+            else
+                die '无效的 WireGuard 落地机配对链接'
+            fi
             upstream_protocol=wireguard
-        else
+        elif [[ -n $exit_link ]]; then
             deployment_parse_link "$exit_link" || die '无效的落地机连接链接'
+        else
+            deferred_relay=yes
         fi
         unset upstream_password
     fi
     if [[ $role == exit && $protocol == wireguard ]]; then
-        menu_read '首个对端的 WireGuard 公钥（可留空，稍后添加）：' wireguard_relay_key || return 1
         listen=::
-        if [[ -n $wireguard_relay_key ]]; then
-            wireguard_relay_key=$(wireguard_normalize_public_key "$wireguard_relay_key") || die '无效的对端 WireGuard 公钥'
-            menu_read '对端可访问的落地机 IP 或域名（可留空，稍后导出）：' wireguard_host || return 1
-            if [[ -n $wireguard_host ]]; then
-                wireguard_host_valid "$wireguard_host" || die '请输入有效的落地机 IP 或域名'
-            fi
+        menu_read '线路机可访问的落地机 IP 或域名：' wireguard_host || return 1
+        wireguard_host_valid "$wireguard_host" || die '请输入有效的落地机 IP 或域名'
+        menu_read 'WireGuard UDP 端口 [51820]：' port || return 1
+        port=${port:-51820}
+        require_port "$port"
+        IFS= menu_read '线路机 WireGuard 配对链接（可留空）：' relay_link || return 1
+        if [[ -n $relay_link ]]; then
+            wireguard_relay_key=$(wireguard_parse_identity "$relay_link") ||
+                die '请提供线路机未绑定落地机的 WireGuard 配对链接'
         fi
     elif [[ $role == exit ]]; then
         if [[ $protocol == socks ]]; then
@@ -3723,10 +4677,7 @@ menu_deploy_role() (
         esac
     fi
 
-    if [[ $protocol == wireguard ]]; then
-        menu_read 'WireGuard UDP 端口 [51820]：' port || return 1
-        port=${port:-51820}
-    elif [[ $protocol == vless && $security == reality ]]; then
+    if [[ $protocol == vless && $security == reality ]]; then
         menu_read '监听端口 [443]：' port || return 1
         port=${port:-443}
         menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
@@ -3751,7 +4702,7 @@ menu_deploy_role() (
         menu_read "监听端口 [$default_port]：" port || return 1
         port=${port:-$default_port}
         if [[ $role != exit ]]; then node_args+=(--host "$listen"); fi
-    else
+    elif [[ $protocol != wireguard ]]; then
         if [[ $role != exit ]]; then
             menu_tls_transport "$protocol" yes transport_args "$preset" || {
                 result=$?
@@ -3814,6 +4765,7 @@ menu_deploy_role() (
     if [[ $protocol == wireguard ]]; then
         printf '将创建 WireGuard 落地节点 %s，监听 %s 的 UDP %s 端口。\n' "$name" "$listen" "$port"
         printf '请确保对端能访问本机 UDP %s。经互联网接入时检查防火墙、云安全组或路由器端口转发。\n' "$port"
+        printf '部署完成后将显示落地机 WireGuard 配对链接。\n'
     else
         printf '将创建节点 %s，监听 %s 的 TCP %s 端口。\n' "$name" "$listen" "$port"
         if [[ $role == exit && $protocol == socks ]]; then
@@ -3826,6 +4778,8 @@ menu_deploy_role() (
         printf '上游将使用认证 SOCKS5，经已有加密隧道访问 %s 的 TCP %s 端口。\n' "$upstream_host" "$upstream_port"
     elif [[ $upstream_protocol == socks-tls ]]; then
         printf '上游将使用 SOCKS5 + TLS，并验证 %s 的证书。落地端口为 TCP %s。\n' "$upstream_host" "$upstream_port"
+    elif [[ $deferred_relay == yes ]]; then
+        printf '%s\n' '本次只配置客户端入口。导入落地机链接前，此节点的流量会被阻断。'
     fi
     menu_confirm '开始部署？[yes/N]：' answer || return 1
     [[ $answer == yes ]] || return 0
@@ -3845,10 +4799,16 @@ menu_deploy_role() (
     if [[ $cert_mode != none ]]; then
         deployment_prepare_certificate "$cert_mode" "$domain" "$email" "$cert_chain" "$cert_key" || return 1
     fi
-    args=(init "$role" "$name" --port "$port" --listen "$listen")
+    if [[ $deferred_relay == no ]] && engine_json_equal "$STATE" <(initial_state); then
+        args=(init "$role" "$name")
+        if ! service_active; then "$BASH" "$SCRIPT_PATH" start || return 1; fi
+    else
+        args=(wizard create "$role" "$name")
+    fi
+    args+=(--port "$port" --listen "$listen")
     if [[ $role == exit && $protocol == wireguard ]]; then
-        args+=(--wireguard)
-        if [[ -n $wireguard_relay_key ]]; then args+=("--wireguard-peer-key=$wireguard_relay_key"); fi
+        args+=(--wireguard --host "$wireguard_host")
+        if [[ -n $relay_link ]]; then args+=(--wireguard-peer-link "$relay_link"); fi
     elif [[ $role == exit ]]; then
         args+=(--source "$source")
         if [[ $protocol == socks-tls ]]; then args+=(--socks-tls); fi
@@ -3856,46 +4816,63 @@ menu_deploy_role() (
         args+=(--protocol "$protocol" "${node_args[@]}")
     fi
     if [[ $cert_mode != none ]]; then args+=(--cert "$cert_name" --domain "$domain"); fi
-    if [[ $role == relay ]]; then
+    if [[ $role == relay && -n $exit_link ]]; then
         new_workdir
         printf '%s\n' "$exit_link" > "$WORK/exit-link" || return 1
         unset exit_link
         args+=(--exit-link "$WORK/exit-link")
     fi
-    if ! service_active; then "$BASH" "$SCRIPT_PATH" start || return 1; fi
     "$BASH" "$SCRIPT_PATH" "${args[@]}" || return 1
     if [[ $protocol == wireguard ]]; then
-        printf 'WireGuard 落地节点 %s 已部署。可在主菜单 1 → 3 添加其他对端。\n' "$name"
+        printf 'WireGuard 落地节点 %s 已部署。\n' "$name"
         if [[ -z $wireguard_relay_key ]]; then
-            printf '请先登记对端公钥，再为对应设备导出连接配置。\n'
-        else
-            printf 'xrayctl 线路机使用 1 → 5 导出的配对链接，其他 WireGuard 客户端使用 1 → 6 导出的配置模板。\n'
-            if [[ -n $wireguard_host ]]; then
-                printf '在线路机选 9 → 2 并选择客户端入站协议，再粘贴下面的配对链接。若应用用本机 SOCKS5，选 9 → 2 → 2。\n'
-                "$BASH" "$SCRIPT_PATH" wireguard link "$name" "$wireguard_host" "$wireguard_relay_key" ||
-                    printf '可在落地机选择 1 → 5 重新导出配对链接。\n' >&2
+            if pairing_link=$("$BASH" "$SCRIPT_PATH" wireguard invite "$name"); then
+                printf '落地机配对链接。在线路机选 9 → 2，导入后回这里登记线路机。\n%s\n' "$pairing_link"
+                if [[ -n ${menu_output:-} ]]; then
+                    printf '%s\n' "$name" > "$menu_output.pairing"
+                else
+                    menu_pair_wireguard "$name"
+                fi
+            else
+                printf '可在落地机选 1 → 9 重新导出待配对链接。\n' >&2
             fi
+        elif pairing_link=$("$BASH" "$SCRIPT_PATH" wireguard link "$name" "$wireguard_host" "$wireguard_relay_key"); then
+            printf 'WireGuard 配对链接。在线路机选 9 → 2，按提示粘贴。\n%s\n' "$pairing_link"
+        else
+            printf '可在落地机选择 1 → 5 重新导出配对链接。\n' >&2
         fi
         return
     fi
-    if [[ $protocol == vmess ]]; then
-        printf '%s部署完成。%s用 bash xrayctl.sh info %s --show-secret 查看 VMess 参数，再手动填入手机或电脑的客户端。\n' \
-            "${menu_ok:-}" "${menu_reset:-}" "$name"
-        return 0
+    printf '%s部署完成。%s\n' "${menu_ok:-}" "${menu_reset:-}"
+    menu_deployed_connection "$name" "$protocol" "$domain" "$role"
+    if [[ $deferred_relay == yes ]]; then
+        printf '%s\n' '线路机入口已保存。返回进度页后可导入落地机链接。'
     fi
-    printf '%s部署完成。%s连接链接含认证凭据，请妥善保管。\n' "${menu_ok:-}" "${menu_reset:-}"
-    if [[ $upstream_protocol == wireguard ]]; then
-        printf '将下面的客户端连接链接导入手机或电脑。\n'
+    if [[ $wireguard_pending == yes ]]; then
+        upstream_tag=$(jq -r --arg tag "$name" '.wizard_upstreams[$tag] // "upstream"' -- "$STATE") || return 1
+        if pairing_link=$("$BASH" "$SCRIPT_PATH" wireguard relay-link "$upstream_tag"); then
+            printf '\n线路机回传链接。回落地机按 a 登记，或从主菜单选 1 → 3。\n%s\n' "$pairing_link"
+        else
+            printf '可在线路机选 1 → 10 重新导出回传链接。\n' >&2
+        fi
     fi
-    "$BASH" "$SCRIPT_PATH" url "$name" default || printf '%s\n' '可在节点菜单中重新导出连接链接。' >&2
 )
 
 menu_deploy_wizard() {
-    local status=0 choice
-    menu_deploy_role "$@" || status=$?
+    local status=0 choice title=部署结果 pair_tag=
+    if [[ $1 == add ]]; then
+        title=创建节点
+        menu_create_node "${@:2}" || status=$?
+    else
+        menu_deploy_role "$@" || status=$?
+    fi
     if [[ -n ${menu_output:-} ]]; then
+        if [[ -f $menu_output.pairing ]]; then
+            IFS= read -r pair_tag < "$menu_output.pairing" || return 1
+            rm -f -- "$menu_output.pairing"
+        fi
         if [[ -f $menu_output ]]; then
-            menu_show_result '部署结果' "$status" deploy || return 1
+            menu_show_result "$title" "$status" deploy last "$pair_tag" || return 1
         elif (( status )); then
             menu_read '按 Enter 返回菜单：' choice || return 1
         fi
@@ -3904,28 +4881,35 @@ menu_deploy_wizard() {
 }
 
 menu_exit_socks() {
-    menu_page 'SOCKS5 落地机 · 选择加密方式' '返回' \
+    local -a options=()
+    if [[ ${protocol_step:-no} == yes ]]; then options+=(--step); fi
+    menu_page 'SOCKS5 落地机 · 选择加密方式' '返回' "${options[@]}" \
         'SOCKS5 + TLS|menu_deploy_wizard exit socks-tls|||Xray 直接加密线路机到落地机的连接，需要域名和 TLS 证书。' \
-        'SOCKS5（使用已有系统 VPN）|menu_deploy_wizard exit socks|||在已有的加密隧道 IP 上监听，可在主菜单 1 → 8 配对系统 WireGuard。'
+        'SOCKS5（使用已有系统 VPN）|menu_deploy_wizard exit socks|||在已有的加密隧道 IP 上监听，可在主菜单 1 → 8 配对系统 WireGuard。' || [[ $? == 2 ]]
 }
 
 menu_deploy_protocol() {
-    local role=$1 title guide=
+    local role=$1 title guide=${2:-} protocol_step=${4:-no}
+    local -a extra=() options=()
+    if [[ $protocol_step == yes ]]; then options+=(--step); fi
+    if [[ ${3:-} == inspect ]]; then
+        extra+=("按名称检查已有节点|menu_wizard_choose_node $role")
+    fi
     case "$role" in
         standalone) title='独立节点 · 选择入站' ;;
         relay)
             title='线路机 · 选择客户端连接协议'
-            guide=$'选应用连接线路机时使用的协议，下一步再粘贴落地机生成的连接链接。\n线路机到落地机的连接方式由该链接决定。'
+            guide+=${guide:+$'\n'}$'选应用连接线路机时使用的协议，下一步再粘贴落地机生成的连接链接。\n线路机到落地机的连接方式由该链接决定。'
             ;;
         exit)
-            menu_page '落地机 · 选择链路' '返回' \
+            menu_page '落地机 · 选择链路' '返回' "${options[@]}" --guide "$guide" \
                 'Trojan + TLS|menu_deploy_wizard exit trojan' \
                 'SOCKS5（落地机监听）|menu_exit_socks|||可用 Xray 的 TLS 加密，或通过已有系统 VPN 连接。' \
-                'WireGuard（由 Xray 建立隧道）|menu_deploy_wizard exit wireguard'
+                'WireGuard（由 Xray 建立隧道）|menu_deploy_wizard exit wireguard' "${extra[@]}"
             return
             ;;
     esac
-    menu_page "$title" '返回' --guide "$guide" \
+    menu_page "$title" '返回' "${options[@]}" --guide "$guide" \
         "VLESS + TLS|menu_deploy_wizard $role vless" \
         "本机 SOCKS5|menu_deploy_wizard $role socks" \
         "VLESS REALITY + Vision|menu_deploy_wizard $role vless reality" \
@@ -3933,21 +4917,23 @@ menu_deploy_protocol() {
         "Trojan + TLS|menu_deploy_wizard $role trojan" \
         "VMess + TLS|menu_deploy_wizard $role vmess" \
         "本机 HTTP 代理|menu_deploy_wizard $role http" \
-        "VLESS + XHTTP + TLS|menu_deploy_wizard $role vless tls xhttp"
+        "VLESS + XHTTP + TLS|menu_deploy_wizard $role vless tls xhttp" "${extra[@]}"
 }
 
 menu_wireguard() {
-    local guide=$'线路机用 7 取得公钥。落地机为每台线路机或设备登记各自的公钥。\n新增对端后，选 5 导出 xrayctl 配对链接，或选 6 导出标准 WireGuard 配置模板。'
+    local guide=$'落地机部署后，在线路机导入待配对链接，再回落地机用 3 登记回传链接。\n已登记的对端可选 5 导出配对链接，或选 6 导出标准 WireGuard 配置模板。'
     local export_prompt='节点名 落地地址 [对端公钥]（用空格分隔，多对端时须填公钥）'
     menu_page 'WireGuard 管理' '返回' --guide "$guide" \
         '列出 WireGuard 节点与出站|wireguard list' \
         '列出落地节点的对端|wireguard peer list|节点名' \
-        '添加对端|wireguard peer add|节点名 对端公钥' \
+        '登记线路机或添加对端|wireguard peer add|节点名 回传链接或对端公钥' \
         '移除对端|wireguard peer remove --yes|节点名 对端公钥|yes' \
         "导出 xrayctl 配对链接|wireguard link|$export_prompt" \
         "导出标准 WireGuard 配置模板|wireguard profile|$export_prompt" \
-        '生成或查看线路机 WireGuard 公钥|wireguard key||yes' \
-        '系统 WireGuard（供 SOCKS5 使用）|menu_system_wireguard'
+        '生成或导出线路机未绑定配对链接|wireguard relay-link||yes' \
+        '系统 WireGuard（供 SOCKS5 使用）|menu_system_wireguard' \
+        '导出落地机待配对链接|wireguard invite|节点名 [落地地址]' \
+        '导出线路机回传链接|wireguard relay-link upstream'
 }
 
 menu_system_wireguard() {
@@ -3959,13 +4945,1098 @@ menu_system_wireguard() {
         '查看系统 WireGuard 状态|wireguard system status'
 }
 
+wizard_host_status() (
+    local state core=missing assets=missing unit=missing config=missing service_state=unknown
+    local system=unsupported dependencies=missing rendered load lockfd
+    if (require_install_system) >/dev/null 2>&1; then
+        system=ready
+        load=$(service show --property=LoadState --value 2>/dev/null) || load=
+        if [[ $load == not-found ]]; then
+            service_state=missing
+        else
+            service_state=$(service show --property=ActiveState --value 2>/dev/null) || service_state=unknown
+            case $service_state in
+                active|inactive|failed|activating|deactivating|reloading) ;;
+                *) service_state=unknown ;;
+            esac
+        fi
+    fi
+    if command -v jq >/dev/null && command -v flock >/dev/null; then dependencies=ready; fi
+    if [[ -f $CORE && -x $CORE && ! -L $CORE ]]; then core=ready; fi
+    if [[ -f $UNIT && ! -L $UNIT ]]; then unit=ready; fi
+    if [[ -d $ASSETS && ! -L $ASSETS &&
+          -f $ASSETS/geoip.dat && ! -L $ASSETS/geoip.dat &&
+          -f $ASSETS/geosite.dat && ! -L $ASSETS/geosite.dat ]]; then assets=ready; fi
+    if [[ -e $CONFIG || -L $CONFIG ]]; then config=unchecked; fi
+    if [[ $dependencies == ready && -z ${MANAGER_LOCK_FD:-} && -f $BASE/lock && ! -L $BASE/lock && ! -L $BASE ]]; then
+        if exec {lockfd}<"$BASE/lock"; then flock -s "$lockfd" || return 1; fi
+    fi
+    if [[ -L $BASE || ( -e $BASE && ! -d $BASE ) ||
+          -L $BASE/lock || ( -e $BASE/lock && ! -f $BASE/lock ) ]]; then
+        state=invalid
+    elif [[ -e $JOURNAL || -L $JOURNAL || -e $UPDATE_JOURNAL || -L $UPDATE_JOURNAL ]]; then
+        state=pending
+    elif [[ -e $BASE/uninstalled || -L $BASE/uninstalled ]]; then
+        state=uninstalled
+    else
+        state=$(management_state)
+    fi
+    if [[ $state == managed ]]; then
+        if [[ $core != ready || $unit != ready || $assets != ready || ! -f $CONFIG ||
+              -L $CONFIG || -L $CONF_DIR || -L $BASE ]]; then state=partial; fi
+        if [[ $dependencies == ready ]]; then
+            if ! rendered=$(render_state "$STATE" 2>/dev/null); then
+                state=invalid
+                config=invalid
+            else
+                if [[ $state == managed ]] && engine_json_equal "$STATE" <(initial_state) 2>/dev/null; then state=initial; fi
+                if [[ -L $CONFIG || ( -e $CONFIG && ! -f $CONFIG ) ]]; then
+                    config=invalid
+                elif [[ -f $CONFIG ]]; then
+                    if ! engine_json_equal "$CONFIG" <(printf '%s\n' "$rendered") 2>/dev/null; then
+                        config=drift
+                    elif [[ $state != partial && $EUID == 0 ]] && getent passwd xray >/dev/null; then
+                        if runuser -u xray -- test -r "$CONFIG" >/dev/null 2>&1 &&
+                           validate_config "$CONFIG" >/dev/null 2>&1; then
+                            config=valid
+                        else
+                            config=invalid
+                        fi
+                    fi
+                fi
+            fi
+        fi
+    fi
+    printf '{"state":"%s","system":"%s","dependencies":"%s","core":"%s","assets":"%s","unit":"%s","config":"%s","service":"%s"}\n' \
+        "$state" "$system" "$dependencies" "$core" "$assets" "$unit" "$config" "$service_state"
+)
+
+IFS= read -r -d '' WIZARD_STATUS_FILTERS <<'JQ' || true
+def wizard_display_text:
+  if type == "string" then gsub("[[:cntrl:]]"; "?") else "" end;
+def wizard_target($state; $tag):
+  first($state.config.outbounds[] | select(.tag == $tag)) // {};
+def wizard_applies($tag):
+  .inboundTag == null or ((.inboundTag | type) == "array" and (.inboundTag | index($tag)) != null);
+def wizard_plain_rule:
+  (.type // "field") == "field" and (.outboundTag | type) == "string" and
+  ((keys - ["type","inboundTag","outboundTag","ruleTag"]) | length) == 0;
+def wizard_exit_source($state; $tag):
+  .inboundTag == [$tag] and
+  ((.sourceIP // .source) as $source
+    | ($source | type == "array" and length > 0)
+      and (del(.sourceIP, .source) | wizard_plain_rule)
+      and (wizard_target($state; .outboundTag) |
+           .protocol == "freedom" and (.settings.redirect // "") == "" and
+           (.proxySettings.tag // .streamSettings.sockopt.dialerProxy // "") == ""));
+def wizard_exit_block($state; $tag):
+  .inboundTag == [$tag] and wizard_plain_rule and wizard_target($state; .outboundTag).protocol == "blackhole";
+def wizard_exit_acl($state; $tag):
+  (.[0] | wizard_exit_source($state; $tag)) and (.[1] | wizard_exit_block($state; $tag));
+def wizard_target_kind:
+  if .protocol == "freedom" then "direct"
+  elif .protocol == "blackhole" then "blocked"
+  elif .protocol == null or (.protocol | IN("dns","loopback")) then "unknown"
+  else "upstream" end;
+def wizard_facts($state):
+  . as $inbound | .tag as $tag
+  | ($state.config.routing.rules // []) as $rules
+  | ($rules | map(select(wizard_applies($tag)))) as $applicable
+  | ($rules | map(select(.inboundTag == [$tag]))) as $scoped
+  | ($applicable[0] // {}) as $first
+  | (if ($applicable | length) == 0 then $state.config.outbounds[0] // {}
+     elif $first | wizard_plain_rule then wizard_target($state; $first.outboundTag)
+     else {} end) as $target
+  | ($target | wizard_target_kind) as $kind
+  | (if (try $state.wizard_roles[$tag] catch null) | IN("standalone","relay","exit") then $state.wizard_roles[$tag]
+     elif .protocol == "wireguard" or
+          ((.protocol | IN("trojan","socks")) and any($scoped[]; wizard_exit_source($state; $tag)))
+       then "exit"
+     elif $kind == "upstream" or any($scoped[]; wizard_plain_rule and (wizard_target($state; .outboundTag) | wizard_target_kind) == "upstream")
+       then "relay"
+     elif $kind == "direct" then "standalone"
+     else "unknown" end) as $role
+  | (if $role == "exit" and ($applicable | wizard_exit_acl($state; $tag)) then "exit" else $kind end) as $actual_kind
+  | (if ($state.config.routing.script // "") != "" then "ambiguous"
+     elif $actual_kind == "exit" then "ready"
+     elif ($applicable | length) > 0 and ($first | wizard_plain_rule | not) then "ambiguous"
+     elif $target.protocol == null then "invalid"
+     elif ($target.proxySettings.tag // $target.streamSettings.sockopt.dialerProxy // $target.settings.redirect // "") != ""
+       then "ambiguous"
+     elif $role == "relay" and ($kind != "upstream" or ($applicable | length) == 0) then "missing"
+     elif $role == "exit" and ($inbound.protocol != "wireguard" or $kind != "direct" or $first.inboundTag != [$tag])
+       then "missing"
+     elif $role == "standalone" and $kind != "direct" then "invalid"
+     elif $kind | IN("unknown","blocked") then "invalid"
+     else "ready" end) as $route
+  | (($state.disabled_nodes | index($tag)) == null) as $enabled
+  | ($state.disabled_users[$tag] // []) as $disabled_users
+  | ([try (user_field as $field | .settings[$field][] | user_name | select(type == "string" and (test("[[:cntrl:]]") | not)) |
+           . as $name | select(($disabled_users | index($name)) == null)) catch empty]) as $users
+  | {tag: $tag, role: $role, protocol: (.protocol // ""), listen: (.listen // "0.0.0.0"), port,
+     enabled: $enabled, transport: (.streamSettings.network // "raw"), security: (.streamSettings.security // "none"),
+     host: ($state.advertise[$tag] // ""), user: (first($users[] | select(. == "default")) // $users[0] // ""),
+     route: $route, route_kind: $actual_kind, route_scoped: ($first.inboundTag == [$tag]),
+     upstream: (if $kind == "upstream" then $target.tag else "" end),
+     upstream_protocol: (if $kind == "upstream" then $target.protocol else "" end),
+     upstream_security: (if $kind == "upstream" then ($target.streamSettings.security // "none") else "" end),
+     peers: (if .protocol == "wireguard" and (.settings.peers | type) == "array" then (.settings.peers | length) else 0 end),
+     pairing: (if .protocol == "wireguard" then
+       if wg_inbound_valid then
+         if (.settings.peers | length) > 0 then "registered" else "waiting" end
+       else "manual" end
+       else "none" end),
+     source: (if ($scoped | wizard_exit_acl($state; $tag)) then ($scoped[0].sourceIP // $scoped[0].source | join(", ")) else "" end)}
+  | . as $facts
+  | (if $facts.security == "reality" and ($inbound.streamSettings.realitySettings.privateKey | wg_key)
+      then "present" else "" end) as $reality
+  | . + {link: (if .enabled | not then "disabled"
+      elif .host == "" and (.protocol | IN("wireguard","vless","vmess","trojan","shadowsocks","socks","http")) then "missing_host"
+      elif .protocol == "wireguard" then if .pairing == "manual" then "manual" else "ready" end
+      elif .protocol == "vmess" and .user != "" then "manual"
+      elif .user == "" then "unsupported"
+      elif (try ($state | advertised_uri($tag; $facts.user; $reality)) catch null) != null then "ready"
+      else "unsupported" end)}
+  | (.protocol, .listen, .transport, .security, .host, .upstream_protocol, .upstream_security, .source) |= wizard_display_text;
+JQ
+
+wizard_nodes() {
+    wireguard_jq "$WIZARD_STATUS_FILTERS"'
+        . as $state | [.config.inbounds[] | wizard_facts($state)]
+    ' "$STATE"
+}
+
+wizard_listener_matches() {
+    local expected=$1 exposed=$2 comparison
+    [[ $expected == "$exposed" ]] && return 0
+    if [[ $exposed == '*' ]]; then
+        [[ $expected == 0.0.0.0 || $expected == :: ]]
+        return
+    fi
+    if [[ $expected == *:* && $exposed == *:* ]]; then
+        comparison=$(normalize_cidr "$expected") && [[ $comparison == "$(normalize_cidr "$exposed")" ]]
+        return
+    fi
+    return 1
+}
+
+wizard_listener_status() {
+    local protocol=$1 listen=$2 port=$3 enabled=$4 socket_type=-t sockets pid local_address owner
+    local result=missing queue1 queue2 connection state
+    if [[ $enabled != true ]]; then printf '%s\n' disabled; return; fi
+    case $protocol in
+        wireguard) socket_type=-u ;;
+        vless|vmess|trojan|socks|http|shadowsocks) ;;
+        *) printf '%s\n' unknown; return ;;
+    esac
+    if ! (require_port "$port" && require_ip "$listen") 2>/dev/null ||
+       ! sockets=$(ss -H -l -n -p "$socket_type" "sport = :$port" 2>/dev/null); then
+        printf '%s\n' unknown
+        return
+    fi
+    pid=$(service show --property=MainPID --value 2>/dev/null) || pid=
+    while read -r state queue1 queue2 local_address connection owner; do
+        [[ -n $local_address ]] || continue
+        local_address=${local_address%:*}
+        local_address=${local_address#\[}
+        local_address=${local_address%\]}
+        if wizard_listener_matches "$listen" "$local_address"; then
+            if [[ $pid =~ ^[1-9][0-9]*$ && $owner == *"pid=$pid,"* ]]; then
+                printf '%s\n' ready
+                return
+            fi
+            if [[ $owner == *pid=* ]]; then
+                result=conflict
+            elif [[ $result != conflict ]]; then
+                result=unknown
+            fi
+        elif [[ $owner == *pid=* ]] &&
+             [[ ! $pid =~ ^[1-9][0-9]*$ || $owner != *"pid=$pid,"* ]]; then
+            if [[ $local_address == '*' || ( $local_address == 0.0.0.0 && $listen != *:* ) ||
+                  ( $local_address == :: && $listen == *:* ) ]]; then
+                result=conflict
+            fi
+        fi
+    done <<< "$sockets"
+    printf '%s\n' "$result"
+}
+
+wizard_certificate_status() {
+    local tag=$1 security=$2 host=$3 certificates item chain key public private_public starts now match
+    local result=missing matching_option=-checkhost invalid=0 expired=0 mismatch=0 manual=0
+    if [[ $security != tls ]]; then printf '%s\n' none; return; fi
+    if ! command -v openssl >/dev/null; then printf '%s\n' unchecked; return; fi
+    certificates=$(node_jq '[
+        node($tag).streamSettings.tlsSettings.certificates // []
+        | .[] | select((.usage // "encipherment") == "encipherment")
+        | {chain: (.certificateFile // ""), key: (.keyFile // ""), embedded: has("certificate")}
+    ]' -c --arg tag "$tag" "$STATE") || { printf '%s\n' unchecked; return; }
+    if ipv4_valid "$host" || [[ $host == *:* ]]; then matching_option=-checkip; fi
+    now=$(date +%s)
+    while IFS= read -r item; do
+        [[ -n $item ]] || continue
+        chain=$(jq -r .chain <<< "$item")
+        key=$(jq -r .key <<< "$item")
+        if [[ $(jq -r .embedded <<< "$item") == true ]]; then
+            manual=1
+            continue
+        fi
+        [[ -f $chain && -r $chain && -f $key && -r $key ]] || continue
+        if ! public=$(openssl x509 -in "$chain" -noout -pubkey 2>/dev/null) ||
+           ! private_public=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) ||
+           [[ $public != "$private_public" ]]; then
+            invalid=1
+        elif ! starts=$(openssl x509 -in "$chain" -noout -startdate 2>/dev/null) ||
+             ! starts=$(date -d "${starts#notBefore=}" +%s 2>/dev/null) || (( starts > now )); then
+            invalid=1
+        elif ! openssl x509 -in "$chain" -noout -checkend 0 >/dev/null 2>&1; then
+            expired=1
+        elif [[ -z $host ]]; then
+            printf '%s\n' missing_host
+            return
+        elif ! match=$(LC_ALL=C openssl x509 -in "$chain" -noout "$matching_option" "$host" 2>/dev/null) ||
+             [[ $match != *' does match certificate' ]]; then
+            mismatch=1
+        else
+            printf '%s\n' ready
+            return
+        fi
+    done < <(jq -c '.[]' <<< "$certificates")
+    if (( mismatch )); then result=mismatch
+    elif (( expired )); then result=expired
+    elif (( invalid )); then result=invalid
+    elif (( manual )); then result=unchecked
+    fi
+    printf '%s\n' "$result"
+}
+
+wizard_node_status() {
+    local tag=$1 node protocol listen port enabled security host certificate listener host_status=missing suggested=
+    local -a wizard_fields
+    require_tag "$tag"
+    node=$(wireguard_jq "$WIZARD_STATUS_FILTERS"'
+        . as $state | node($tag) | wizard_facts($state)
+    ' --arg tag "$tag" "$STATE") || return 1
+    mapfile -t wizard_fields < <(jq -r '.protocol,.listen,((.port // "") | tostring | gsub("[[:cntrl:]]"; "?")),.enabled,.security,.host' <<< "$node")
+    protocol=${wizard_fields[0]}
+    listen=${wizard_fields[1]}
+    port=${wizard_fields[2]}
+    enabled=${wizard_fields[3]}
+    security=${wizard_fields[4]}
+    host=${wizard_fields[5]}
+    if [[ -n $host ]]; then
+        if wireguard_host_valid "$host" || [[ $host == localhost ]]; then host_status=ready
+        else host_status=invalid
+        fi
+    fi
+    certificate=$(wizard_certificate_status "$tag" "$security" "$host") || return 1
+    listener=$(wizard_listener_status "$protocol" "$listen" "$port" "$enabled") || return 1
+    if declare -F wizard_upstream_tag >/dev/null; then
+        suggested=$(wizard_upstream_tag "$tag") || return 1
+        suggested=$(node_jq '
+            ((try .wizard_upstreams[$tag] catch null) // $candidate) as $hint
+            | .config as $config
+            | ($config.outbounds | map(select(.protocol | IN("wireguard","trojan","socks")))) as $upstreams
+            | (first($upstreams[] | select(.tag == $hint))
+               // (if ($config.inbounds | length) == 1 then first($upstreams[] | select(.tag == "upstream")) else empty end)
+               // {}) | .tag // ""
+        ' -r --arg candidate "$suggested" --arg tag "$tag" "$STATE") || suggested=
+    fi
+    jq --arg certificate "$certificate" --arg listener "$listener" \
+       --arg host_status "$host_status" --arg suggested "$suggested" '
+        . + {certificate: $certificate, listener: $listener, host_status: $host_status, suggested_upstream: $suggested}
+    ' <<< "$node"
+}
+
+wizard_probe_fingerprint() {
+    local invocation hash
+    service_active || return 1
+    invocation=$(service show --property=InvocationID --value 2>/dev/null) || return 1
+    [[ $invocation =~ ^[0-9a-fA-F]{32}$ && $invocation != 00000000000000000000000000000000 ]] || return 1
+    hash=$(sha256sum < "$STATE") || return 1
+    printf '%s %s\n' "${hash%% *}" "$invocation"
+}
+
+wizard_probe_verified() {
+    local tag=$1 fingerprint
+    [[ -f $BASE/wizard-checks/$tag && ! -L $BASE/wizard-checks && ! -L $BASE/wizard-checks/$tag ]] || return 1
+    fingerprint=$(wizard_probe_fingerprint) || return 1
+    [[ $(<"$BASE/wizard-checks/$tag") == "$fingerprint" ]]
+}
+
+wizard_record_probe() {
+    local tag=$1 fingerprint=$2 directory=$BASE/wizard-checks
+    [[ -n $fingerprint && $fingerprint == "$(wizard_probe_fingerprint)" ]] || return 1
+    [[ ! -L $directory && ( ! -e $directory || -d $directory ) && ! -L $directory/$tag ]] || return 1
+    mkdir -p -m 700 -- "$directory" &&
+        printf '%s\n' "$fingerprint" > "$WORK/probe-result" &&
+        atomic_copy "$WORK/probe-result" "$directory/$tag" 0600
+}
+
+wizard_run_probe() {
+    (( $# == 1 || $# == 2 )) || usage_error '用法：wizard probe TAG [URL]'
+    local tag=$1 directory=$BASE/wizard-checks fingerprint= facts upstream
+    require_tag "$tag"
+    ensure_no_drift
+    service_active || die '请先启动 Xray，再测试联通'
+    facts=$(wizard_node_status "$tag") || return 1
+    if jq -e '.role == "relay" and (.route != "ready" or .route_kind != "upstream")' <<< "$facts" >/dev/null; then
+        die '请先确认此线路节点的上游和转发路由'
+    fi
+    [[ ! -L $directory && ( ! -e $directory || -d $directory ) && ! -L $directory/$tag ]] ||
+        die '联通记录目录无效'
+    rm -f -- "$directory/$tag" || return 1
+    fingerprint=$(wizard_probe_fingerprint) || fingerprint=
+    wizard_connection_probe "$@" || return
+    if ! wizard_record_probe "$tag" "$fingerprint"; then
+        print_error '本次联通测试已通过，结果未保存到当前配置'
+    fi
+    upstream=$(jq -r 'select(.role == "relay" and .route == "ready" and .route_kind == "upstream") | .upstream' <<< "$facts") || return 1
+    if [[ -n $upstream ]]; then
+        (wizard_export_probe_receipt "$tag" "$upstream") || print_error '本次联通测试已通过，未生成落地机验证凭据'
+    fi
+}
+
+wizard_recover() {
+    require_no_arguments 'wizard recover' "$@"
+    require_root
+    need jq flock
+    new_workdir
+    lock_manager
+    [[ ! -L $JOURNAL && ! -L $UPDATE_JOURNAL && ! -L $STATE && ! -L $CONFIG && ! -L $BASE/uninstalled &&
+       ! -e $BASE/uninstalled ]] || die '存在无效文件或已卸载状态，无法自动恢复'
+    if [[ ! -e $JOURNAL && ! -e $UPDATE_JOURNAL ]]; then
+        printf '%s\n' '没有待恢复的事务。'
+        return
+    fi
+    if [[ -e $UPDATE_JOURNAL ]]; then require_managed; fi
+    recover_transactions || die '无法恢复中断事务，已保留恢复记录'
+    printf '%s\n' '恢复检查完成。'
+}
+
+wizard_repair_installation() (
+    local file mode member candidate=$WORK/repair-config.json result
+    local need_bundle=no created_dir= created_assets= unit_changed=no
+    local -a operands=() created_files=()
+    local -A options=()
+    parse_options '--version --archive --sha256' '' "$@"
+    [[ ${#operands[@]} == 0 ]] || usage_error '用法：wizard repair [--version TAG] [--archive ZIP --sha256 HEX]'
+    require_install_system
+    for file in "$CONF_DIR" "$ASSETS"; do
+        [[ ! -L $file && ( ! -e $file || -d $file ) ]] || die "无法恢复该目录：$file"
+    done
+    for file in "$CORE" "$CONFIG" "$UNIT" "$ASSETS/geoip.dat" "$ASSETS/geosite.dat"; do
+        [[ ! -L $file && ( ! -e $file || -f $file ) ]] || die "无法恢复该文件：$file"
+    done
+    [[ ! -e $CORE || -x $CORE ]] || die '已存在的内核缺少执行权限，请检查文件权限'
+    render_state "$STATE" > "$candidate" || die '管理配置无效，无法重建运行配置'
+    if [[ -e $CONFIG ]]; then
+        engine_json_equal "$CONFIG" "$candidate" || die '运行配置与管理记录不一致，先处理外部修改'
+    fi
+    if [[ ! -f $CORE || ! -f $ASSETS/geoip.dat || ! -f $ASSETS/geosite.dat ]]; then
+        need_bundle=yes
+        [[ -n ${options[--version]-} ]] || usage_error '修复内核或 Geo 数据需要 --version TAG'
+        verify_core_bundle "${options[--version]}" "$WORK" "${options[--archive]-}" "${options[--sha256]-}"
+    fi
+    getent group xray >/dev/null && getent passwd xray >/dev/null || die '缺少 Xray 服务账户，请先恢复安装环境'
+    trap '
+        result=$?
+        trap - EXIT
+        if (( result )); then
+            for file in "${created_files[@]}"; do rm -f -- "$file"; done
+            if [[ -n $created_dir ]]; then rmdir -- "$created_dir" 2>/dev/null || true; fi
+            if [[ -n $created_assets ]]; then rmdir -- "$created_assets" 2>/dev/null || true; fi
+            if [[ $unit_changed == yes ]]; then systemctl daemon-reload >&2 || true; fi
+        fi
+        exit "$result"
+    ' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ ! -d $CONF_DIR ]]; then
+        install -d -m 0750 -o root -g xray -- "$CONF_DIR" || return 1
+        created_dir=$CONF_DIR
+    fi
+    if [[ $need_bundle == yes ]]; then
+        if [[ ! -d $ASSETS ]]; then
+            install -d -m 0755 -- "$ASSETS" || return 1
+            created_assets=$ASSETS
+        fi
+        for member in xray geoip.dat geosite.dat; do
+            file=$(core_update_target "$member") || return 1
+            [[ ! -e $file ]] || continue
+            if [[ $member == xray ]]; then mode=0755; else mode=0644; fi
+            created_files+=("$file")
+            atomic_copy "$WORK/$member" "$file" "$mode" || return 1
+        done
+    fi
+    validate_config "$candidate" || die '配置校验未通过，补齐操作已撤回'
+    if [[ ! -e $CONFIG ]]; then
+        created_files+=("$CONFIG")
+        atomic_copy "$candidate" "$CONFIG" 0640 xray || return 1
+    fi
+    if [[ ! -e $UNIT ]]; then
+        write_service_unit > "$WORK/repair-unit" || return 1
+        created_files+=("$UNIT")
+        atomic_copy "$WORK/repair-unit" "$UNIT" 0644 || return 1
+        unit_changed=yes
+        systemctl daemon-reload || return 1
+    fi
+    if (( ${#created_files[@]} )); then
+        printf '已补齐文件\n%s\n' "$(printf '  %s\n' "${created_files[@]}")"
+    else
+        printf '%s\n' '管理文件齐全，配置校验通过。'
+    fi
+)
+
+menu_wizard_row() {
+    local title=$1 width
+    width=$(printf '%s' "$title" | LC_ALL=C.UTF-8 wc -L) || return 1
+    printf '%s%*s │ %s\n' "$title" "$((8 - width))" '' "$2"
+}
+
+menu_wizard_host_guide() {
+    local summary=$1
+    local -A labels=(
+        [ready]='已就绪' [missing]='缺失' [valid]='校验通过' [invalid]='校验失败'
+        [drift]='与管理配置不一致' [unchecked]='待校验' [unsupported]='无法连接 systemd'
+        [active]='已启动' [inactive]='已停止' [failed]='启动失败' [unknown]='待检查'
+    )
+    local field value label
+    local -a fields=(core assets config service) titles=(内核 Geo数据 配置 服务)
+    menu_wizard_row '检查项目' '状态'
+    for field in "${!fields[@]}"; do
+        value=$(jq -r --arg key "${fields[field]}" '.[$key] // "unknown"' <<< "$summary") || return 1
+        label=${labels[$value]:-状态变化中}
+        menu_wizard_row "${titles[field]}" "$label"
+    done
+}
+
+menu_wizard_change() {
+    local description=$1 answer
+    shift
+    menu_screen '确认修改'
+    menu_text "$description" 0 ''
+    menu_confirm '应用此更改？[yes/N]：' answer || return 1
+    if [[ $answer == yes ]]; then menu_execute '配置结果' "$@"; fi
+}
+
+menu_wizard_certificate() (
+    local tag=$1 current=$2 domain choice cert mode email= chain= key= answer packages
+    local -a needed=()
+    menu_screen '配置 TLS 证书'
+    menu_read "节点域名${current:+ [$current]}（0 返回）：" domain || return 1
+    [[ $domain != 0 ]] || return 0
+    domain=${domain:-$current}
+    deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
+    menu_item 1 '使用已导入证书'
+    menu_item 2 '导入证书链和私钥'
+    menu_item 3 '自动签发并续期'
+    menu_item 0 '返回'
+    menu_read '证书 [1]：' choice || return 1
+    case ${choice:-1} in
+        1)
+            menu_read '已导入的证书名（留空返回）：' cert || return 1
+            [[ -n $cert ]] || return 0
+            menu_wizard_change "节点 $tag 将使用域名 $domain 与证书 $cert。应用时 Xray 可能短暂重启。" \
+                wizard node "$tag" --host "$domain" --cert "$cert"
+            return
+            ;;
+        2)
+            mode=import
+            IFS= menu_read '证书链文件路径（留空返回）：' chain || return 1
+            [[ -n $chain ]] || return 0
+            IFS= menu_read '私钥文件路径（留空返回）：' key || return 1
+            [[ -n $key ]] || return 0
+            ;;
+        3)
+            mode=issue
+            printf '%s\n' '域名需解析到本机，Certbot 需要可用的公网 TCP 80。继续即同意 Let’s Encrypt 服务条款。'
+            menu_read 'Let’s Encrypt 联系邮箱（留空返回）：' email || return 1
+            [[ -n $email ]] || return 0
+            [[ $email =~ ^[A-Za-z0-9][^[:space:]@]*@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die '请输入有效邮箱'
+            ;;
+        0) return 0 ;;
+        *) die '请选择 1、2 或 3' ;;
+    esac
+    menu_confirm "为节点 $tag 准备证书并设置域名 $domain？[yes/N]：" answer || return 1
+    [[ $answer == yes ]] || return 0
+    packages=$(deployment_packages "$mode" no) || return 1
+    if [[ -n $packages ]]; then
+        mapfile -t needed <<< "$packages"
+        install_dependency_packages "${needed[@]}" || return 1
+    fi
+    local cert_name=
+    deployment_prepare_certificate "$mode" "$domain" "$email" "$chain" "$key" || return 1
+    menu_execute '配置 TLS 证书' wizard node "$tag" --host "$domain" --cert "$cert_name"
+)
+
+menu_wizard_upstream() (
+    local tag=$1 link previous=$2 target= port= type= wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
+    local upstream_protocol upstream_host upstream_port upstream_user upstream_password
+    menu_screen '导入落地机链接'
+    IFS= menu_read '落地机连接链接（输入不回显，留空返回）：' -s link || return 1
+    printf '\n'
+    [[ -n $link ]] || return 0
+    if [[ $link == wireguard://* ]]; then
+        wireguard_parse_invite "$link" || wireguard_parse_link "$link" || { print_error '无效的落地机 WireGuard 链接'; return 1; }
+        type=WireGuard target=$wireguard_endpoint
+    else
+        deployment_parse_link "$link" || { print_error '无效的落地机连接链接'; return 1; }
+        type=$upstream_protocol target=$upstream_host port=$upstream_port
+    fi
+    new_workdir
+    printf '%s\n' "$link" > "$WORK/link" || return 1
+    menu_wizard_change "节点 $tag 将转发到 $type $target${port:+:$port}。${previous:+当前上游为 $previous。}向导为所选节点设置专用出站和路由，Xray 可能短暂重启。" \
+        wizard relay "$tag" --exit-link "$WORK/link"
+)
+
+menu_wizard_route() {
+    local tag=$1 role=$2 preferred=$3 targets target rows
+    menu_screen '设置节点路由'
+    targets=$("$BASH" "$SCRIPT_PATH" outbound list) || return 1
+    targets=$(jq -c --arg role "$role" '[.[] | select(if $role == "relay"
+        then (.protocol | IN("freedom","blackhole","dns","loopback") | not) else .protocol == "freedom" end)]' <<< "$targets") || return 1
+    if [[ $targets == '[]' ]]; then
+        printf '%s\n' '没有可选出站。线路机请先导入落地机链接。'
+        menu_read '按 Enter 返回：' rows
+        return
+    fi
+    rows=$(jq -r '.[] | "\(.tag)  \(.protocol)"' <<< "$targets") || return 1
+    printf '可用出站\n%s\n' "$rows"
+    menu_read "出站名${preferred:+ [$preferred]}（0 返回）：" target || return 1
+    [[ $target != 0 ]] || return 0
+    target=${target:-$preferred}
+    [[ -n $target ]] || return 0
+    if jq -e --arg tag "$target" 'any(.[]; .tag == $tag)' <<< "$targets" >/dev/null; then
+        menu_wizard_change "节点 $tag 将使用出站 $target。其他节点的路由保留，Xray 可能短暂重启。" \
+            wizard route "$tag" "$target"
+    else
+        print_error '请选择列出的出站'
+        menu_read '按 Enter 返回：' target
+    fi
+}
+
+menu_wizard_test_tools() {
+    local role=$1 manager socket_pkg=iproute2 package answer
+    local -a needed=()
+    if [[ $role != exit ]]; then
+        if ! command -v curl >/dev/null; then needed+=(curl); fi
+        if ! command -v setpriv >/dev/null; then needed+=(util-linux); fi
+        if ! command -v ss >/dev/null; then
+            manager=$(dependency_package_manager)
+            case "$manager" in dnf|yum) socket_pkg=iproute ;; esac
+            needed+=("$socket_pkg")
+        fi
+    fi
+    if [[ $role != standalone ]] && ! command -v python3 >/dev/null; then needed+=(python3); fi
+    (( ${#needed[@]} )) || return 0
+    menu_confirm "安装联通测试所需工具 ${needed[*]}？[yes/N]：" answer || return 2
+    [[ $answer == yes ]] || return 2
+    install_dependency_packages "${needed[@]}" || return 1
+    for package in "${needed[@]}"; do
+        case "$package" in
+            util-linux) package=setpriv ;;
+            iproute|iproute2) package=ss ;;
+        esac
+        command -v "$package" >/dev/null || return 1
+    done
+}
+
+menu_wizard_do() {
+    local operation=$1 tag=$2 role=$3 node value answer host security protocol port user upstream suggested status
+    local -a fields
+    node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
+    mapfile -t fields < <(jq -r '.host, .security, .protocol, (.port // ""), .user, .upstream, .suggested_upstream' <<< "$node")
+    host=${fields[0]} security=${fields[1]} protocol=${fields[2]} port=${fields[3]}
+    user=${fields[4]} upstream=${fields[5]} suggested=${fields[6]}
+    case "$operation" in
+        check) ;;
+        port)
+            menu_screen '修改端口'
+            menu_read "节点 $tag 的新端口（当前 $port，留空返回）：" value || return 1
+            if [[ -n $value ]]; then
+                menu_wizard_change "节点 $tag 的端口将从 $port 改为 $value。请同步检查客户端和防火墙，Xray 可能短暂重启。" \
+                    wizard node "$tag" --port "$value"
+            fi
+            ;;
+        host)
+            if [[ $security == tls ]]; then menu_wizard_certificate "$tag" "$host"; return; fi
+            menu_screen '设置连接地址'
+            menu_read "客户端或线路机可访问的 IP 或域名${host:+ [当前 $host]}（留空返回）：" value || return 1
+            if [[ -n $value ]]; then
+                menu_wizard_change "只更新节点 $tag 的对外地址为 $value，后续使用此地址导出链接。" \
+                    wizard node "$tag" --host "$value"
+            fi
+            ;;
+        cert) menu_wizard_certificate "$tag" "$host" ;;
+        enable) menu_wizard_change "启用节点 $tag。Xray 可能短暂重启。" enable "$tag" ;;
+        start) menu_wizard_change '启动本机 Xray 服务，启用的节点将开始监听。' start ;;
+        restart) menu_wizard_change '重启本机 Xray 服务，当前连接可能短暂中断。' restart ;;
+        log) menu_execute '查看 Xray 日志' log ;;
+        parameters) menu_execute '查看节点参数' info "$tag" ;;
+        export)
+            if [[ $protocol == vmess ]]; then
+                menu_wizard_change "VMess 地址为 ${host:-待配置}。显示节点 $tag 的客户端凭据。" info "$tag" --show-secret
+            elif [[ -n $user ]]; then
+                menu_execute '导出连接链接' url "$tag" "$user"
+            else
+                menu_execute '查看节点参数' info "$tag"
+            fi
+            ;;
+        upstream) menu_wizard_upstream "$tag" "$upstream" ;;
+        route) menu_wizard_route "$tag" "$role" "${suggested:-$upstream}" ;;
+        routes) menu_execute '核对路由规则' route list ;;
+        reply)
+            if [[ -n $upstream ]]; then menu_execute '线路机回传链接' wireguard relay-link "$upstream"; fi
+            ;;
+        invite)
+            if [[ -z $host ]]; then menu_wizard_do host "$tag" "$role"; return; fi
+            menu_execute '导出落地机待配对链接' wireguard invite "$tag"
+            ;;
+        pair) menu_pair_wireguard "$tag" ;;
+        bound)
+            if [[ -z $host ]]; then menu_wizard_do host "$tag" "$role"; return; fi
+            menu_screen '导出已配对链接'
+            menu_read '线路机公钥（只有一个对端时可留空）：' value || return 1
+            if [[ -n $value ]]; then menu_execute '导出已配对链接' wireguard link "$tag" "$host" "$value"
+            else menu_execute '导出已配对链接' wireguard link "$tag" "$host"; fi
+            ;;
+        source)
+            menu_screen '设置允许的线路机地址'
+            menu_read '线路机来源 IP 或 CIDR（留空返回）：' value || return 1
+            if [[ -n $value ]]; then
+                menu_wizard_change "落地节点 $tag 将只允许 $value 转发，Xray 可能短暂重启。" wizard exit-source "$tag" "$value"
+            fi
+            ;;
+        probe)
+            menu_screen '测试实际联通'
+            if [[ $role == exit ]]; then
+                printf '%s\n' '在线路机的配置向导完成实际转发测试，然后复制它输出的验证凭据。'
+                menu_read '线路机的联通验证凭据（留空返回）：' value || return 1
+                [[ -n $value ]] || return 0
+                if menu_wizard_test_tools "$role"; then
+                    menu_execute '核对联通凭据' wizard verify "$tag" "$value"
+                else
+                    status=$?
+                    [[ $status == 2 ]] || return "$status"
+                fi
+                return
+            fi
+            if [[ $role == relay ]] && ! jq -e '.route == "ready" and .route_kind == "upstream"' <<< "$node" >/dev/null; then
+                printf '%s\n' '请先为此节点配置落地机上游与转发路由。'
+                menu_read '按 Enter 返回：' value
+                return
+            fi
+            printf '%s\n' '测试从本机通过此入站发起一次请求，使用当前路由。公网接入仍需从客户端验证。'
+            menu_read '测试 HTTP(S) 地址 [https://example.com/]（0 返回）：' value || return 1
+            [[ $value != 0 ]] || return 0
+            value=${value:-https://example.com/}
+            menu_confirm '发起测试请求？[yes/N]：' answer || return 1
+            [[ $answer == yes ]] || return 0
+            if menu_wizard_test_tools "$role"; then
+                menu_execute '测试结果' wizard probe "$tag" "$value"
+            else
+                status=$?
+                [[ $status == 2 ]] || return "$status"
+            fi
+            ;;
+    esac
+}
+
+menu_wizard_settings() {
+    local role=$1 tag=$2 node
+    local -a choices=(
+        "连接地址或域名|menu_wizard_do host $tag $role"
+        "监听端口|menu_wizard_do port $tag $role"
+        "启用节点|menu_wizard_do enable $tag $role"
+        "启动服务|menu_wizard_do start $tag $role"
+        "重启服务|menu_wizard_do restart $tag $role"
+        "查看服务日志|menu_wizard_do log $tag $role"
+    )
+    node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
+    if jq -e '.security == "tls"' <<< "$node" >/dev/null; then
+        choices+=("配置 TLS 证书|menu_wizard_do cert $tag $role")
+    fi
+    menu_page "配置 $tag" '返回' --step --guide '选择要单独修改的项目。确认后才会应用。' "${choices[@]}" || [[ $? == 2 ]]
+}
+
+menu_wizard_links() {
+    local role=$1 tag=$2 node
+    local -a choices=()
+    node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
+    case "$role" in
+        relay)
+            choices+=("导入或更换落地机链接|menu_wizard_do upstream $tag $role"
+                      "补齐或调整转发路由|menu_wizard_do route $tag $role")
+            if jq -e '.upstream_protocol == "wireguard"' <<< "$node" >/dev/null; then
+                choices+=("重新导出线路机回传链接|menu_wizard_do reply $tag $role")
+            fi
+            ;;
+        exit)
+            if jq -e '.protocol == "wireguard"' <<< "$node" >/dev/null; then
+                choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"
+                          "重新导出落地机待配对链接|menu_wizard_do invite $tag $role"
+                          "导出已配对链接|menu_wizard_do bound $tag $role"
+                          "设置直连出站|menu_wizard_do route $tag $role")
+            else
+                choices+=("允许的线路机来源地址|menu_wizard_do source $tag $role"
+                          "导出落地机链接|menu_wizard_do export $tag $role")
+            fi
+            ;;
+        standalone)
+            choices+=("导出客户端链接或参数|menu_wizard_do export $tag $role"
+                      "设置直连出站|menu_wizard_do route $tag $role")
+            ;;
+    esac
+    if [[ $role == relay ]]; then choices+=("导出客户端链接或参数|menu_wizard_do export $tag $role"); fi
+    choices+=("测试实际联通|menu_wizard_do probe $tag $role")
+    menu_page "连接与路由 · $tag" '返回' --step "${choices[@]}" || [[ $? == 2 ]]
+}
+
+menu_wizard_progress() {
+    local role=$1 tag=$2 host_state=$3 node=$4
+    local node_status cert_status transport port route_label pairing_label= route_ok=no config_valid upstream_label
+    local -a data
+    mapfile -t data < <(jq -r '[.protocol, .listen, (.port // ""), .transport, .security, .host,
+        .certificate, .listener, .route, .route_kind, .upstream, .upstream_protocol, .pairing, .source,
+        .host_status, .suggested_upstream]
+        | .[] | tostring | gsub("[[:cntrl:]]"; "?")' <<< "$node")
+    local protocol=${data[0]} listen=${data[1]} security=${data[4]} address=${data[5]}
+    local cert=${data[6]} listener=${data[7]} route=${data[8]} kind=${data[9]} upstream=${data[10]} upstream_protocol=${data[11]}
+    local pairing=${data[12]} source=${data[13]}
+    port=${data[2]}
+    transport=${data[3]}
+    config_valid=$(jq -r .config <<< "$host_state") || return 1
+    case "$listener" in
+        ready) node_status=已监听 ;;
+        missing) node_status=待监听 ;;
+        conflict) node_status=端口被占用 ;;
+        disabled) node_status=已停用 ;;
+        *) node_status=待核对监听 ;;
+    esac
+    case "$cert" in
+        ready) cert_status=证书有效 ;;
+        missing_host) cert_status=待配置证书域名 ;;
+        expired) cert_status=证书已过期 ;;
+        mismatch) cert_status=证书与域名不匹配 ;;
+        invalid) cert_status=证书或私钥无效 ;;
+        missing) cert_status=缺少证书 ;;
+        *) cert_status=待核对证书 ;;
+    esac
+    case "$role/$route/$kind" in
+        relay/ready/upstream) route_ok=yes; route_label="已指向 $upstream" ;;
+        standalone/ready/direct|exit/ready/direct) route_ok=yes; route_label=已直连 ;;
+        exit/ready/exit) route_ok=yes; route_label="已限制来源 $source" ;;
+        */ambiguous/*) route_label='存在条件或自定义路由，需核对' ;;
+        *) route_label='待配置此节点的路由' ;;
+    esac
+    menu_wizard_host_guide "$host_state"
+    menu_wizard_row 入站 "$protocol / $transport，$listen 端口 ${port:-待配置}，$node_status"
+    if [[ ${data[14]} == invalid ]]; then address="地址无效（$address）"; fi
+    menu_wizard_row 地址 "${address:-待配置}"
+    if [[ $security == tls ]]; then menu_wizard_row 证书 "$cert_status"; fi
+    if [[ $role == relay ]]; then
+        if [[ -n $upstream ]]; then upstream_label="$upstream ($upstream_protocol)"
+        elif [[ -n ${data[15]} ]]; then upstream_label="已配置 ${data[15]}，待连接路由"
+        else upstream_label='待导入落地机链接'; fi
+        menu_wizard_row 上游 "$upstream_label"
+    fi
+    menu_wizard_row 路由 "$route_label"
+    if [[ $role == exit && $protocol == wireguard ]]; then
+        case "$pairing" in
+            waiting) pairing_label='等待线路机回传' ;;
+            registered)
+                if [[ $route_ok == yes && $config_valid == valid ]] && wizard_probe_verified "$tag"; then
+                    pairing_label='配对已登记 · 联通正常（最近一次双机测试通过）'
+                else
+                    pairing_label='配对已登记 · 联通待验证（在线路机测试）'
+                fi
+                ;;
+            *) pairing_label='需核对现有 WireGuard 对端' ;;
+        esac
+        menu_wizard_row 配对 "$pairing_label"
+    elif [[ $route_ok == yes && $config_valid == valid ]] && wizard_probe_verified "$tag"; then
+        if [[ $role == exit ]]; then menu_wizard_row 联通 '联通正常（最近一次双机测试通过）'
+        else menu_wizard_row 联通 '联通正常（最近一次本机测试通过）'; fi
+    elif [[ $role == exit ]]; then
+        menu_wizard_row 联通 '待线路机验证'
+    else
+        menu_wizard_row 联通 '待验证'
+    fi
+}
+
+menu_wizard_node() {
+    local role=$1 tag=$2 title host_state facts guide operation next status protocol security cert listener address_state route suggested enabled pairing service_state config
+    local -a fields choices
+    title="$(menu_wizard_role_name "$role") · $tag"
+    while :; do
+        host_state=$(wizard_host_status) || return 1
+        if ! jq -e '.state == "managed" and .config != "drift" and .dependencies == "ready"' <<< "$host_state" >/dev/null; then
+            if menu_wizard_host_problem "$host_state"; then continue; else status=$?; fi
+            [[ $status == 2 ]]
+            return
+        fi
+        facts=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
+        mapfile -t fields < <(jq -r '.protocol, .security, .certificate, .listener, .host_status, .route, .route_kind,
+            .suggested_upstream, .enabled, .pairing' <<< "$facts")
+        protocol=${fields[0]} security=${fields[1]} cert=${fields[2]} listener=${fields[3]} address_state=${fields[4]}
+        route=${fields[5]}/${fields[6]} suggested=${fields[7]} enabled=${fields[8]} pairing=${fields[9]}
+        service_state=$(jq -r .service <<< "$host_state") || return 1
+        config=$(jq -r .config <<< "$host_state") || return 1
+        if [[ $security == tls && $cert != ready && $cert != unchecked ]]; then
+            operation=cert next='配置证书和域名'
+        elif [[ $enabled != true ]]; then
+            operation=enable next='启用节点'
+        elif [[ $listener == conflict ]]; then
+            operation=port next='更换被占用的端口'
+        elif [[ $config == invalid || $service_state == failed ]]; then
+            operation=log next='查看配置或服务错误'
+        elif [[ $address_state != ready ]]; then
+            operation=host next='配置连接地址'
+        elif [[ $route == ambiguous/* ]]; then
+            operation=routes next='核对现有路由规则'
+        elif [[ $role == relay && $route != ready/upstream ]]; then
+            if [[ -n $suggested ]]; then operation=route next='补齐节点的转发路由'
+            else operation=upstream next='导入落地机链接'; fi
+        elif [[ $role == exit && $protocol != wireguard && $route != ready/exit ]]; then
+            operation=source next='设置允许的线路机来源'
+        elif [[ $role != relay && $route != ready/direct && $route != ready/exit ]]; then
+            operation=route next='核对节点出站路由'
+        elif [[ $service_state != active ]]; then
+            operation=start next='启动 Xray 服务'
+        elif [[ $listener == missing ]]; then
+            operation=restart next='重启服务并检查监听'
+        elif [[ $role == exit && $pairing == waiting ]]; then
+            operation=pair next='粘贴线路机回传链接'
+        elif [[ $role == exit ]] && wizard_probe_verified "$tag"; then
+            if [[ $protocol == wireguard ]]; then operation=bound next='导出已配对链接'
+            else operation=export next='导出落地机链接'; fi
+        elif [[ $role != exit ]] && wizard_probe_verified "$tag"; then
+            operation=export next='导出客户端链接或参数'
+        else
+            operation=probe next='测试实际联通'
+        fi
+        guide=$(menu_wizard_progress "$role" "$tag" "$host_state" "$facts") || return 1
+        guide+=$'\n按 Enter 执行建议的下一步。'
+        choices=("下一步 · $next|menu_wizard_do $operation $tag $role"
+                 "修改节点参数或服务|menu_wizard_settings $role $tag"
+                 "连接与路由|menu_wizard_links $role $tag"
+                 "重新检查|menu_wizard_do check $tag $role")
+        if [[ $role == exit && $protocol == wireguard ]]; then
+            if [[ $operation != pair ]]; then choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"); fi
+            choices+=("重新导出落地机链接|menu_wizard_do invite $tag $role")
+        fi
+        choices+=("创建其他$(menu_wizard_role_name "$role")|menu_wizard_new_role $role")
+        if menu_page "$title" '返回' --step --guide "$guide" "${choices[@]}"; then continue; else status=$?; fi
+        [[ $status == 2 ]]
+        return
+    done
+}
+
+menu_wizard_role_name() {
+    case "$1" in
+        standalone) printf '%s' '独立节点' ;;
+        relay) printf '%s' '线路机' ;;
+        exit) printf '%s' '落地机' ;;
+        add) printf '%s' '添加节点' ;;
+    esac
+}
+
+menu_wizard_host_problem() {
+    local summary=$1 state config system dependencies guide status
+    local -a actions=('重新检查|menu_wizard_refresh' '运行基础诊断|doctor')
+    state=$(jq -r .state <<< "$summary") || return 1
+    config=$(jq -r .config <<< "$summary") || return 1
+    system=$(jq -r .system <<< "$summary") || return 1
+    dependencies=$(jq -r .dependencies <<< "$summary") || return 1
+    if [[ $dependencies != ready ]]; then
+        guide='缺少配置管理工具。安装所需工具后可继续。'
+        actions=('安装缺失的依赖|menu_wizard_dependencies' "${actions[@]}")
+    elif [[ $state == pending ]]; then
+        guide='发现中断事务。先恢复上一份配置或内核，再继续。'
+        actions=('恢复中断事务|wizard recover||yes' "${actions[@]}")
+    elif [[ $system != ready ]]; then
+        guide='无法连接 systemd。请在运行 systemd 的 Linux 主机上使用配置向导。'
+    elif [[ $state == external ]]; then
+        guide='发现由其他工具部署的 Xray。请先通过原部署方式检查服务并备份配置，再安排迁移。'
+        actions+=('查看现有 Xray 服务|menu_wizard_external_status')
+    elif [[ $state == uninstalled ]]; then
+        guide='发现保留的卸载配置。可先查看备份，迁移后再配置。'
+        actions+=('查看备份|backups')
+    elif [[ $config == drift ]]; then
+        guide='运行配置与 Xrayctl 的管理记录不一致。请核对外部修改，再从原修改入口处理。'
+        actions+=('查看管理配置|config show' '校验当前运行配置|test')
+    elif [[ $state == invalid ]]; then
+        guide='管理记录损坏。请先检查备份和状态文件。'
+        actions+=('查看备份|backups')
+    else
+        guide='内核、运行配置或服务文件有缺失。请检查明细，再恢复缺失文件。'
+        actions=('补齐缺失文件|menu_wizard_repair' "${actions[@]}" '显示检查明细|wizard host')
+    fi
+    guide+=$'\n'$(menu_wizard_host_guide "$summary")
+    if menu_page '主机检查' '返回' --step --guide "$guide" "${actions[@]}"; then return 0; else status=$?; fi
+    [[ $status == 2 ]] && return 2
+    return 1
+}
+
+menu_wizard_external_status() {
+    menu_screen '现有 Xray 服务'
+    service status --no-pager || true
+    local choice
+    menu_read '按 Enter 返回：' choice
+}
+
+menu_wizard_refresh() { return 0; }
+
+menu_wizard_dependencies() (
+    local packages answer
+    local -a needed=()
+    require_root
+    packages=$(deployment_packages none no) || return 1
+    [[ -n $packages ]] || return 0
+    mapfile -t needed <<< "$packages"
+    menu_screen '安装缺失的依赖'
+    menu_confirm "安装 ${needed[*]}？[yes/N]：" answer || return 1
+    if [[ $answer == yes ]]; then install_dependency_packages "${needed[@]}"; fi
+)
+
+menu_wizard_repair() {
+    local summary version
+    local -a args=()
+    summary=$(wizard_host_status) || return 1
+    if jq -e '.core != "ready" or .assets != "ready"' <<< "$summary" >/dev/null; then
+        menu_screen '补齐缺失文件'
+        menu_read '获取内核和 Geo 数据的固定版本 [v26.11.9]（0 返回）：' version || return 1
+        [[ $version != 0 ]] || return 0
+        args+=(--version "${version:-v26.11.9}")
+    fi
+    menu_wizard_change '从已保存的配置和验证过的安装包补齐缺失文件。保留现有节点、证书和端口。' wizard repair "${args[@]}"
+}
+
+menu_wizard_choose_node() {
+    local role=$1 tag facts
+    menu_screen '按名称选择节点'
+    menu_read '节点名（留空返回）：' tag || return 1
+    [[ -n $tag ]] || return 0
+    facts=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
+    if [[ $role == exit ]] && ! jq -e '.protocol == "wireguard" or .protocol == "socks" or (.protocol == "trojan" and .security == "tls")' <<< "$facts" >/dev/null; then
+        print_error '落地机向导支持 WireGuard、Trojan + TLS 和 SOCKS5 节点。'
+        menu_read '按 Enter 返回：' tag
+        return
+    fi
+    if [[ $role != exit ]] && jq -e '.role == "exit"' <<< "$facts" >/dev/null; then
+        print_error '请通过落地机向导检查此节点。'
+        menu_read '按 Enter 返回：' tag
+        return
+    fi
+    menu_wizard_node "$role" "$tag"
+}
+
+menu_wizard_new_role() { menu_deploy_protocol "$1" '' inspect; }
+
+menu_wizard_install() (
+    local version answer packages
+    local -a needed=()
+    menu_screen '安装 Xray'
+    menu_read 'Xray 内核固定版本 [v26.11.9]（0 返回）：' version || return 1
+    [[ $version != 0 ]] || return 0
+    version=${version:-v26.11.9}
+    [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || die '请输入固定版本标签'
+    menu_confirm "安装内核 $version 和所需依赖？[yes/N]：" answer || return 1
+    [[ $answer == yes ]] || return 0
+    deployment_preflight || return 1
+    packages=$(deployment_packages none yes) || return 1
+    if [[ -n $packages ]]; then
+        mapfile -t needed <<< "$packages"
+        install_dependency_packages "${needed[@]}" || return 1
+    fi
+    menu_execute '安装 Xray' install --version "$version"
+)
+
+menu_wizard_role() {
+    local role=$1 title summary state status config guide system nodes tag protocol label count i
+    local -a selected choices
+    title=$(menu_wizard_role_name "$role")
+    if [[ $EUID != 0 ]]; then
+        print_error '请用 sudo 运行 Xrayctl，再进入配置向导。'
+        menu_read '按 Enter 返回：' status
+        return
+    fi
+    while :; do
+        summary=$(wizard_host_status) || return 1
+        if ! command -v jq >/dev/null; then
+            if [[ $summary == *'"state":"fresh","system":"ready"'* ]]; then
+                if [[ $role == add ]]; then menu_wizard_install; else menu_deploy_protocol "$role" '先安装所需依赖和 Xray 内核。'; fi
+                return
+            fi
+            if menu_page '主机检查' '返回' --step --guide '缺少配置管理工具。安装所需工具后可继续。' \
+                         '安装缺失的依赖|menu_wizard_dependencies'; then
+                command -v jq >/dev/null && continue
+                return 0
+            else status=$?; fi
+            [[ $status == 2 ]]
+            return
+        fi
+        state=$(jq -r .state <<< "$summary") || return 1
+        config=$(jq -r .config <<< "$summary") || return 1
+        system=$(jq -r .system <<< "$summary") || return 1
+        if [[ $system != ready || $state != @(fresh|initial|managed) || $config == drift ]] ||
+           jq -e '.dependencies != "ready" and .state != "fresh"' <<< "$summary" >/dev/null; then
+            if menu_wizard_host_problem "$summary"; then continue; else status=$?; fi
+            [[ $status == 2 ]]
+            return
+        fi
+        guide=$(menu_wizard_host_guide "$summary") || return 1
+        case "$state/$role" in
+            fresh/add)
+                if menu_page "$title" '返回' --step --guide "$guide" '下一步 · 安装 Xray|menu_wizard_install'; then continue; else status=$?; fi
+                [[ $status == 2 ]]
+                return
+                ;;
+            */add) menu_add; return ;;
+            fresh/*|initial/*)
+                if menu_deploy_protocol "$role" "$guide" '' yes; then continue; else status=$?; fi
+                [[ $status == 2 ]]
+                return
+                ;;
+        esac
+        nodes=$("$BASH" "$SCRIPT_PATH" wizard nodes) || return 1
+        mapfile -t selected < <(jq -r --arg role "$role" 'sort_by(.role != $role) | .[] | select(if $role == "relay" then .role != "exit"
+            elif $role == "standalone" then .role == "standalone" or .role == "unknown" else .role == "exit" end)
+            | [.tag, .protocol, .role] | @tsv' <<< "$nodes")
+        count=${#selected[@]}
+        case $count in
+            0)
+                if menu_deploy_protocol "$role" "$guide" inspect yes; then continue; else status=$?; fi
+                [[ $status == 2 ]]
+                return
+                ;;
+            1)
+                IFS=$'\t' read -r tag _ <<< "${selected[0]}"
+                menu_wizard_node "$role" "$tag"
+                return
+                ;;
+        esac
+        choices=()
+        for ((i=0; i<count && i<14; i++)); do
+            IFS=$'\t' read -r tag protocol label <<< "${selected[i]}"
+            (require_tag "$tag") >/dev/null 2>&1 || continue
+            if [[ $label == "$role" ]]; then label=; else label='，可继续配置'; fi
+            choices+=("$tag ($protocol$label)|menu_wizard_node $role $tag")
+        done
+        choices+=("按名称检查其他节点|menu_wizard_choose_node $role" "创建$title|menu_deploy_protocol $role")
+        if menu_page "$title · 选择节点" '返回' --step --guide "$guide" "${choices[@]}"; then continue; else status=$?; fi
+        [[ $status == 2 ]]
+        return
+    done
+}
+
 menu_deploy() {
-    local guide=$'选项 1–3 只适用于首次部署，或 Xray 已安装但仍处于初始配置的主机。\n已有配置时，选 4 添加节点。管理现有 WireGuard 对端请到主菜单 1。'
-    menu_page '一键部署' '返回' --guide "$guide" \
-        '独立节点|menu_deploy_protocol standalone' \
-        '线路机|menu_deploy_protocol relay' \
-        '落地机|menu_deploy_protocol exit' \
-        '引导创建节点（已部署主机）|menu_add'
+    menu_page '配置向导' '返回' --guide '选本机的用途。向导会检查当前配置并推荐下一步。' \
+        '独立节点|menu_wizard_role standalone' \
+        '线路机|menu_wizard_role relay' \
+        '落地机|menu_wizard_role exit' \
+        '添加节点|menu_wizard_role add'
 }
 
 menu_restore_terminal() {
@@ -4012,7 +6083,7 @@ interactive_menu() {
         '服务与日志|menu_service' \
         '内核安装、更新与备份|menu_maintenance' \
         '工具|menu_tools' \
-        '一键部署|menu_deploy' || true
+        '配置向导|menu_deploy' || true
     if [[ -n $menu_output ]]; then
         menu_restore_terminal
         trap - EXIT INT TERM HUP
@@ -4061,6 +6132,14 @@ main() {
             doctor
             return
             ;;
+        wizard)
+            case "${1:-}" in
+                host) require_no_arguments 'wizard host' "${@:2}"; wizard_host_status; return ;;
+                recover) wizard_recover "${@:2}"; return ;;
+                nodes|inspect|create|node|relay|route|exit-source|probe|verify|repair) ;;
+                *) show_help wizard; usage_error '无效的配置向导操作' ;;
+            esac
+            ;;
         uuid)
             require_no_arguments "$action" "$@"
             uuid
@@ -4092,15 +6171,16 @@ main() {
                     system_wireguard_command "${@:2}"
                     return
                     ;;
-                key/1)
+                key/1|relay-link/1)
                     require_root
                     need flock
                     new_workdir
                     lock_manager
-                    wireguard_key
+                    if [[ $1 == key ]]; then wireguard_key; else wireguard_export_reply; fi
                     return
                     ;;
-                list/1|peer/*|link/3|link/4|profile/3|profile/4) ;;
+                list/1|peer/*|link/3|link/4|profile/3|profile/4|invite/2|invite/3) ;;
+                relay-link/2) require_tag "$2" ;;
                 *) show_help wireguard; usage_error '无效的 WireGuard 操作或参数' ;;
             esac
             ;;
@@ -4182,11 +6262,24 @@ main() {
                 die '存在中断事务，先执行 config recover'
             case "$action" in
                 init) initialize_role "$@" ;;
+                wizard)
+                    case "$1" in
+                        nodes) require_no_arguments 'wizard nodes' "${@:2}"; wizard_nodes ;;
+                        inspect) (( $# == 2 )) || usage_error '用法：wizard inspect TAG'; wizard_node_status "$2" ;;
+                        create) configure_role "${@:2}" ;;
+                        probe) wizard_run_probe "${@:2}" ;;
+                        verify) (( $# == 3 )) || usage_error '用法：wizard verify TAG RECEIPT'; wizard_import_probe_receipt "$2" "$3" ;;
+                        repair) wizard_repair_installation "${@:2}" ;;
+                        *) wizard_configure_command "$@" ;;
+                    esac
+                    ;;
                 wireguard)
                     case "$1" in
                         list) wireguard_list ;;
                         peer) wireguard_peer_command "${@:2}" ;;
                         link) wireguard_export_link "${@:2}" ;;
+                        invite) wireguard_export_invite "${@:2}" ;;
+                        relay-link) wireguard_export_reply "${@:2}" ;;
                         profile) wireguard_export_profile "${@:2}" ;;
                     esac
                     ;;
