@@ -1480,7 +1480,9 @@ def advertised_uri($tag; $member; $reality_public):
       | if $user.flow then .flow = $user.flow else . end
       | if $network == "ws" then .path = ($stream.wsSettings.path // "/")
         elif $network == "xhttp" then
-          .path = ($stream.xhttpSettings.path // "/") | .mode = ($stream.xhttpSettings.mode // "auto")
+          ($stream.xhttpSettings.host // "") as $http_host
+          | .path = ($stream.xhttpSettings.path // "/") | .mode = ($stream.xhttpSettings.mode // "auto")
+          | .host = (if $http_host == "" then $endpoint else $http_host end)
         elif $network == "grpc" then
           .serviceName = ($stream.grpcSettings.serviceName | if type == "string" and length > 0 then .
                           else error("gRPC 缺少服务名，请使用客户端 JSON") end)
@@ -1756,7 +1758,7 @@ def wg_key:
 def wg_addresses($slot):
   "0123456789abcdef" as $hex
   | ($slot / 16 | floor) as $hi | ($slot % 16) as $lo
-  | (if $hi == 0 then "" else $hex[$hi:$hi + 1] end) + $hex[$lo:$lo + 1] as $suffix
+  | ((if $hi == 0 then "" else $hex[$hi:$hi + 1] end) + $hex[$lo:$lo + 1]) as $suffix
   | ["10.66.66.\($slot)/32", "fd64:0:0:66::\($suffix)/128"];
 def wg_client_addresses($slot): wg_addresses($slot) | map(split("/")[0]);
 def wg_slot:
@@ -1992,23 +1994,23 @@ wireguard_peer_command() {
     [[ $server != "$peer" ]] || die '不能将落地机的 WireGuard 公钥用作对端公钥'
     change_state node_mutate "$WIREGUARD_JSON_FILTERS"'
         (.config.inbounds | tag_index($tag)) as $index
-        | .config.inbounds[$index] |= (
-            if wg_inbound_valid then . else error("此入站须由 WireGuard 落地模板创建或与模板一致") end
-            | .settings.peers |= (
-                (first(.[] | select(.publicKey == $peer)) // null) as $existing
-                | if $operation == "remove" then
-                    if $existing != null then map(select(.publicKey != $peer)) else error("找不到此 WireGuard 对端") end
-                  elif $existing != null then
-                    if $requested == 0 then error("此 WireGuard 对端已存在")
-                    elif ($existing | wg_slot) == $requested then .
-                    else error("此 WireGuard 对端已使用其他隧道地址") end
-                  else
-                    (if $requested == 0 then wg_next_slot
-                     elif any(.[]; wg_slot == $requested) then error("此隧道地址已被其他对端使用，请重新导出邀请")
-                     else $requested end) as $slot
-                    | . + [{publicKey: $peer, allowedIPs: wg_addresses($slot)}]
-                  end
-            )
+        # jq 1.6 mis-evaluates this validation inside an update assignment.
+        | if (.config.inbounds[$index] | wg_inbound_valid) then .
+          else error("此入站须由 WireGuard 落地模板创建或与模板一致") end
+        | .config.inbounds[$index].settings.peers |= (
+            (first(.[] | select(.publicKey == $peer)) // null) as $existing
+            | if $operation == "remove" then
+                if $existing != null then map(select(.publicKey != $peer)) else error("找不到此 WireGuard 对端") end
+              elif $existing != null then
+                if $requested == 0 then error("此 WireGuard 对端已存在")
+                elif ($existing | wg_slot) == $requested then .
+                else error("此 WireGuard 对端已使用其他隧道地址") end
+              else
+                (if $requested == 0 then wg_next_slot
+                 elif any(.[]; wg_slot == $requested) then error("此隧道地址已被其他对端使用，请重新导出邀请")
+                 else $requested end) as $slot
+                | . + [{publicKey: $peer, allowedIPs: wg_addresses($slot)}]
+              end
         )
     ' --arg tag "$tag" --arg peer "$peer" --arg operation "$operation" --argjson requested "$requested_slot"
 }
@@ -2352,13 +2354,13 @@ def wizard_replaced_landing_rule($config; $tag):
   .outboundTag as $outbound
   | wizard_landing_rule($config; $tag) or (.inboundTag == [$tag] and wizard_field_route and
       any($config.outbounds[]; .tag == $outbound and wizard_builtin_type("freedom")));
-def wizard_builtin($label; $protocol):
-  first(.config.outbounds[] | select(.tag == $label and wizard_builtin_type($protocol)) | .tag)
+def wizard_builtin($preferred_tag; $protocol):
+  first(.config.outbounds[] | select(.tag == $preferred_tag and wizard_builtin_type($protocol)) | .tag)
   // first(.config.outbounds[] | select(wizard_builtin_type($protocol)) | .tag) // null;
-def wizard_ensure_builtin($label; $protocol):
-  wizard_builtin($label; $protocol) as $tag
+def wizard_ensure_builtin($preferred_tag; $protocol):
+  wizard_builtin($preferred_tag; $protocol) as $tag
   | if $tag != null then . else
-      wizard_free_tag($label) as $tag
+      wizard_free_tag($preferred_tag) as $tag
       | .config.outbounds += [{tag: $tag, protocol: $protocol}]
     end;
 def wizard_set_exit_source($tag; $source):
@@ -3109,20 +3111,27 @@ reality_client_key() {
 node_url() {
     local operation=$1
     shift
-    [[ $# == 2 ]] || die "用法：$operation TAG USER"
-    require_tag "$1"
+    local filter='advertised_uri($tag; $member; $reality_public)' switches=
+    local -a operands=()
+    local -A options=()
     local -a reality_arg=(--arg reality_public '')
+    if [[ $operation == url ]]; then switches=--base64; fi
+    parse_options '' "$switches" "$@"
+    [[ ${#operands[@]} == 2 ]] || die "用法：$operation TAG USER${switches:+ [$switches]}"
+    local tag=${operands[0]} member=${operands[1]}
+    require_tag "$tag"
     if node_jq 'any(.config.inbounds[]; .tag == $tag and .protocol == "vless" and .streamSettings.security == "reality")' \
-           --arg tag "$1" "$STATE" >/dev/null; then
-        reality_client_key "$1" > "$WORK/reality-public" || die '无法导出 REALITY 客户端密钥'
+        --arg tag "$tag" "$STATE" >/dev/null; then
+        reality_client_key "$tag" > "$WORK/reality-public" || die '无法导出 REALITY 客户端密钥'
         reality_arg=(--rawfile reality_public "$WORK/reality-public")
     fi
     if [[ $operation == qr ]]; then
         need qrencode
-        node_jq 'advertised_uri($tag; $member; $reality_public)' -rj --arg tag "$1" --arg member "$2" "${reality_arg[@]}" "$STATE" |
+        node_jq "$filter" -rj --arg tag "$tag" --arg member "$member" "${reality_arg[@]}" "$STATE" |
             qrencode -t ANSIUTF8
     else
-        node_jq 'advertised_uri($tag; $member; $reality_public)' -r --arg tag "$1" --arg member "$2" "${reality_arg[@]}" "$STATE"
+        if [[ ${options[--base64]+set} ]]; then filter+=' | @base64'; fi
+        node_jq "$filter" -r --arg tag "$tag" --arg member "$member" "${reality_arg[@]}" "$STATE"
     fi
 }
 
@@ -3477,7 +3486,11 @@ HELP
         edit) printf '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST]\n' ;;
         info) printf '用法：bash xrayctl.sh info TAG [--show-secret]\n' ;;
         delete|enable|disable) printf '用法：bash xrayctl.sh %s TAG\n' "$topic" ;;
-        url|qr) printf '用法：bash xrayctl.sh %s TAG USER\n' "$topic" ;;
+        url)
+            printf '%s\n' '用法：bash xrayctl.sh url TAG USER [--base64]' \
+                '--base64 编码整条链接，供 v2rayN 等支持 Base64 文本的客户端从剪贴板导入。'
+            ;;
+        qr) printf '用法：bash xrayctl.sh qr TAG USER\n' ;;
         user)
             printf '%s\n' '用法：bash xrayctl.sh user list TAG' \
                 '用法：bash xrayctl.sh user {add|delete|enable|disable} TAG USER'
@@ -4393,7 +4406,7 @@ menu_nodes() {
         '启用节点|enable|节点名' \
         '禁用节点|disable|节点名' \
         '删除节点|delete|节点名|yes' \
-        '生成连接链接|url|节点名 用户名' \
+        '生成连接链接|url|节点名 用户名 [--base64]' \
         '生成二维码|qr|节点名 用户名'
 }
 
@@ -4960,10 +4973,20 @@ menu_deploy_role() (
         return
     fi
     printf '%s部署完成。%s\n' "${menu_ok:-}" "${menu_reset:-}"
-    menu_deployed_connection "$name" "$protocol" "$domain" "$role"
-    if [[ $deferred_relay == yes ]]; then
-        printf '%s\n' '线路机入口已保存。返回进度页后可导入落地机链接。'
+    if [[ $role == relay ]]; then
+        if [[ $deferred_relay == yes ]]; then
+            printf '%s\n' '请先在节点进度页导入落地机链接，再连接客户端。'
+        elif [[ $wireguard_pending == yes ]]; then
+            printf '%s\n' '请先在落地机登记下方的 WireGuard 回传链接，再连接客户端。'
+        fi
+        if ip_is_loopback "$listen"; then
+            printf '此入口监听 %s，仅供线路机本机应用连接。\n' "$listen"
+        fi
+        if ! service_active; then
+            printf '%s\n' '请在节点进度页启动 Xray 服务。'
+        fi
     fi
+    menu_deployed_connection "$name" "$protocol" "$domain" "$role"
     if [[ $wireguard_pending == yes ]]; then
         upstream_tag=$(jq -r --arg tag "$name" '.wizard_upstreams[$tag] // "upstream"' -- "$STATE") || return 1
         if pairing_link=$("$BASH" "$SCRIPT_PATH" wireguard relay-link "$upstream_tag"); then
@@ -5862,6 +5885,7 @@ menu_wizard_do() {
                 menu_execute '查看节点参数' info "$tag"
             fi
             ;;
+        export-base64) menu_execute 'Base64 文本 · v2rayN 剪贴板导入' url "$tag" "$user" --base64 ;;
         upstream) menu_wizard_upstream "$tag" "$upstream" ;;
         route) menu_wizard_route "$tag" "$role" "${suggested:-$upstream}" ;;
         routes) menu_execute '核对路由规则' route list ;;
@@ -5954,6 +5978,10 @@ menu_wizard_links() {
     esac
     if [[ $role == relay ]]; then choices+=("导出客户端链接或参数|menu_wizard_do export $tag $role"); fi
     choices+=("测试实际联通|menu_wizard_do probe $tag $role")
+    if [[ $role != exit ]] && jq -e '.link == "ready" and .protocol == "vless" and
+        .transport == "xhttp" and .security == "tls"' <<< "$node" >/dev/null; then
+        choices+=("导出 Base64 文本（v2rayN 剪贴板导入）|menu_wizard_do export-base64 $tag $role")
+    fi
     menu_page "连接与路由 · $tag" '返回' --step "${choices[@]}" || [[ $? == 2 ]]
 }
 
