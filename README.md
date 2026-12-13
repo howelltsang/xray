@@ -6,10 +6,10 @@
 
 ### 一键运行
 
-在运行 systemd 的 `x86_64` 或 `aarch64` Linux 主机上，将下面的命令整段粘贴到终端。需要 Wget 和 Bash 4.4 或更新版本。已登录 root 时可省略 `sudo`。
+在运行 systemd 的 `x86_64` 或 `aarch64` Linux 主机上，复制下面这行命令到终端。需要 Wget 和 Bash 4.4 或更新版本。已登录 root 时可省略 `sudo`。
 
 ```bash
-bash <(wget -qO- -o- https://raw.githubusercontent.com/howelltsang/xray/main/xrayctl.sh)
+( script=$(mktemp) && trap 'rm -f -- "$script"' EXIT && wget -nv -O "$script" https://raw.githubusercontent.com/howelltsang/xray/main/xrayctl.sh && sudo bash "$script" )
 ```
 
 ### 部署首个节点
