@@ -523,6 +523,83 @@ firewall_command() {
     esac
 }
 
+firewall_wireguard_source() {
+    local network
+    network=$(normalize_cidr "$1") || die "无效的来源 IP 或 CIDR：$1"
+    [[ ${network##*/} != 0 ]] || die '请指定线路机来源，不能允许所有地址'
+    printf '%s\n' "$network"
+}
+
+firewall_wireguard_command() {
+    local operation=${1:-} port=${2:-} table network source listing first comment table_handle=
+    local marker='xrayctl WireGuard UDP sources' rules=$WORK/wireguard-udp.nft
+    local -a networks=()
+    (( $# >= 2 )) || usage_error '用法：firewall wireguard {show|apply|remove} PORT'
+    require_port "$port"
+    port=$((10#$port))
+    table=xrayctl_wg_udp_$port
+    shift 2
+    case "$operation" in
+        show) require_no_arguments 'firewall wireguard show PORT' "$@" ;;
+        remove)
+            (( $# == 1 )) && [[ $1 == --yes ]] || usage_error '用法：firewall wireguard remove PORT --yes'
+            ;;
+        apply)
+            while (( $# )); do
+                case "$1" in
+                    --allow)
+                        (( $# >= 2 )) || usage_error '--allow 缺少来源 IP 或 CIDR'
+                        source=$2
+                        shift 2
+                        ;;
+                    --allow=*) source=${1#*=}; shift ;;
+                    *) usage_error "未知选项 $1" ;;
+                esac
+                network=$(firewall_wireguard_source "$source") || return 1
+                networks+=("$network")
+            done
+            (( ${#networks[@]} > 0 )) || usage_error '用法：firewall wireguard apply PORT --allow IP/CIDR [--allow IP/CIDR]'
+            ;;
+        *) usage_error "未知 WireGuard 防火墙操作 $operation" ;;
+    esac
+    need nft
+    listing=$(nft -n list tables inet) || die '无法读取本机 nftables 规则'
+    if [[ $'\n'$listing$'\n' == *$'\n'"table inet $table"$'\n'* ]]; then
+        listing=$(nft -a -n list table inet "$table") || return 1
+        IFS= read -r first <<< "$listing"
+        [[ $first =~ \#[[:space:]]handle[[:space:]]([0-9]+)$ ]] || die "无法读取防火墙表 $table 的标识"
+        table_handle=${BASH_REMATCH[1]}
+        comment=${listing#*$'\n'}
+        comment=${comment#"${comment%%[!$' \t\n']*}"}
+        comment=${comment%%$'\n'*}
+        [[ $comment == "comment \"$marker\"" || $comment == "comment \"$marker\";" ]] ||
+            die "防火墙表 $table 已被其他规则使用"
+    fi
+    if [[ $operation == show ]]; then
+        if [[ -n $table_handle ]]; then printf '%s\n' "$listing"
+        else printf 'UDP %s 未设置本机 WireGuard 来源限制。\n' "$port"; fi
+    elif [[ $operation == remove ]]; then
+        if [[ -n $table_handle ]]; then
+            nft delete table inet handle "$table_handle" || return 1
+        fi
+        printf 'UDP %s 的本机 WireGuard 来源限制已移除。\n' "$port"
+    else
+        {
+            if [[ -n $table_handle ]]; then printf 'delete table inet handle %s\n' "$table_handle"; fi
+            printf 'create table inet %s { comment "%s"; }\n' "$table" "$marker"
+            printf 'add chain inet %s input { type filter hook input priority -10; policy accept; }\n' "$table"
+            for network in "${networks[@]}"; do
+                printf 'add rule inet %s input %s saddr %s udp dport %s accept\n' \
+                    "$table" "${network%% *}" "${network#* }" "$port"
+            done
+            printf 'add rule inet %s input udp dport %s drop\n' "$table" "$port"
+        } > "$rules" || return 1
+        nft -c -f "$rules" || return 1
+        nft -f "$rules" || return 1
+        printf '已设置 UDP %s 的本机 WireGuard 来源限制。\n' "$port"
+    fi
+}
+
 initial_state() {
     cat <<'JSON'
 {
@@ -3426,7 +3503,11 @@ HELP
             ;;
         firewall)
             printf '%s\n' '用法：bash xrayctl.sh firewall {show|remove --yes}' \
-                '用法：bash xrayctl.sh firewall apply PORT --allow CIDR [--allow CIDR]'
+                '用法：bash xrayctl.sh firewall apply PORT --allow CIDR [--allow CIDR]' \
+                '用法：bash xrayctl.sh firewall wireguard show PORT' \
+                '用法：bash xrayctl.sh firewall wireguard apply PORT --allow IP/CIDR [--allow IP/CIDR]' \
+                '用法：bash xrayctl.sh firewall wireguard remove PORT --yes' \
+                'wireguard 管理指定 UDP 端口的本机临时来源限制。重启或防火墙重载后请核对。'
             ;;
         log) printf '用法：bash xrayctl.sh log [--lines N] [--follow]\n' ;;
         restore) printf '用法：bash xrayctl.sh restore BACKUP_ID\n' ;;
@@ -4374,7 +4455,8 @@ menu_firewall() {
     menu_page '防火墙' '返回' \
         '查看防火墙规则|firewall show' \
         '应用防火墙规则|firewall apply|端口 --allow CIDR（可重复指定 --allow）|yes' \
-        '移除防火墙规则|firewall remove --yes||yes'
+        '移除防火墙规则|firewall remove --yes||yes' \
+        '限制 WireGuard UDP 来源|menu_wireguard_firewall'
 }
 
 menu_network() {
@@ -4569,6 +4651,15 @@ menu_create_node() (
     menu_deployed_connection "$name" "$protocol" "$host" add
 )
 
+menu_exit_source_hint() {
+    if [[ $1 == socks ]]; then
+        menu_text '填写线路机在加密隧道里的 IP，例如 10.50.0.3/32。' 0 ''
+    else
+        menu_text '填写落地机实际看到的线路机来源 IP。公网直连通常填写线路机的公网出口 IP，例如 203.0.113.10/32。' 0 ''
+    fi
+    menu_text '单台线路机可直接填 IP。IPv4 的单地址是 /32，IPv6 是 /128。' 0 ''
+}
+
 menu_deploy_role() (
     local role=$1 protocol=$2 security=${3:-tls} preset=${4:-} title default_name selection name port listen source= domain= version=
     local target host result
@@ -4588,6 +4679,7 @@ menu_deploy_role() (
     menu_screen "${title}一键部署"
     if [[ $protocol == wireguard ]]; then
         printf '%s\n\n' '先部署落地机。线路机导入落地机链接后会生成回传链接，用于完成配对。'
+        menu_text 'WireGuard 使用线路机公钥配对。若还要限制 UDP 来源，填写落地机实际看到的线路机出口 IP，可在 1 → 11 设置。部署预览会给出一键命令。' 0 ''
     elif [[ $role == exit && $protocol == socks ]]; then
         printf '%s\n' '可先用主菜单 1 → 8 在两台主机配对系统 WireGuard，再填写该 VPN 的隧道 IP。其他已有加密 VPN 也可使用。'
     elif [[ $protocol == socks-tls ]]; then
@@ -4660,6 +4752,7 @@ menu_deploy_role() (
                 fi
             fi
         fi
+        menu_exit_source_hint "$protocol"
         menu_read "$socks_source_prompt" source || return 1
         source=${source:-$wg_sources}
         if [[ $protocol == trojan || $protocol == socks-tls ]]; then
@@ -4668,7 +4761,7 @@ menu_deploy_role() (
                 *) listen=0.0.0.0 ;;
             esac
         fi
-        exit_allowed_source "$listen" "$source" "$protocol" >/dev/null || return 1
+        source=$(exit_allowed_source "$listen" "$source" "$protocol") || return 1
     else
         case "$protocol" in
             socks|http) listen=127.0.0.1 ;;
@@ -4767,10 +4860,14 @@ menu_deploy_role() (
     fi
     if [[ $protocol == wireguard ]]; then
         printf '将创建 WireGuard 落地节点 %s，监听 %s 的 UDP %s 端口。\n' "$name" "$listen" "$port"
-        printf '请确保对端能访问本机 UDP %s。经互联网接入时检查防火墙、云安全组或路由器端口转发。\n' "$port"
+        menu_text '请放行对应 UDP 端口。若要启用本机来源限制，可在落地机的另一终端执行下面的命令，再输入线路机的实际来源 IP 或 CIDR。重启后请重新检查。' 0 ''
+        wireguard_firewall_command_line "$((10#$port))"
         printf '部署完成后将显示落地机 WireGuard 配对链接。\n'
     else
         printf '将创建节点 %s，监听 %s 的 TCP %s 端口。\n' "$name" "$listen" "$port"
+        if [[ $role == exit ]]; then
+            printf '仅转发来自线路机来源 %s 的流量。\n' "$source"
+        fi
         if [[ $role == exit && $protocol == socks ]]; then
             printf '认证方式为 SOCKS5 账号密码。请确保线路机经已有加密隧道访问该端口。\n'
         fi
@@ -4828,6 +4925,7 @@ menu_deploy_role() (
     "$BASH" "$SCRIPT_PATH" "${args[@]}" || return 1
     if [[ $protocol == wireguard ]]; then
         printf 'WireGuard 落地节点 %s 已部署。\n' "$name"
+        printf '如需限制 UDP %s 来源，返回配置向导或选主菜单 1 → 11。\n' "$port"
         if [[ -z $wireguard_relay_key ]]; then
             if pairing_link=$("$BASH" "$SCRIPT_PATH" wireguard invite "$name"); then
                 printf '落地机配对链接。在线路机选 9 → 2，导入后回这里登记线路机。\n%s\n' "$pairing_link"
@@ -4923,8 +5021,80 @@ menu_deploy_protocol() {
         "VLESS + XHTTP + TLS|menu_deploy_wizard $role vless tls xhttp" "${extra[@]}"
 }
 
+wireguard_firewall_command_line() {
+    local port=$1
+    shift
+    if (( $# )); then
+        printf 'sudo bash %q firewall wireguard apply %s' "$SCRIPT_PATH" "$port"
+        printf ' %q' "$@"
+        printf '\n'
+    else
+        printf 'read -r -p "线路机来源 IP 或 CIDR: " xrayctl_wg_source && sudo bash %q firewall wireguard apply %s --allow "$xrayctl_wg_source"\n' \
+            "$SCRIPT_PATH" "$port"
+    fi
+}
+
+menu_wireguard_firewall_action() (
+    local operation=$1 default_port=$2 port= value cidr answer package
+    local -a sources=() flags=() networks=()
+    menu_screen '限制 WireGuard UDP 来源'
+    while :; do
+        menu_read "落地机 UDP 端口 [$default_port]（0 返回）：" port || return 1
+        [[ $port != 0 ]] || return 0
+        port=${port:-$default_port}
+        if (require_port "$port"); then break; fi
+    done
+    port=$((10#$port))
+    case "$operation" in
+        show) menu_execute 'WireGuard UDP 来源限制' firewall wireguard show "$port"; return ;;
+        remove)
+            menu_wizard_change "移除 Xrayctl 为 UDP $port 设置的本机来源限制。" firewall wireguard remove "$port" --yes
+            return
+            ;;
+    esac
+    menu_text '填写落地机看到的线路机出口 IP 或 CIDR。单台线路机可以直接填 IP，多个来源用空格分开。' 0 ''
+    while IFS= menu_read '允许的线路机来源 IP 或 CIDR（留空返回）：' value; do
+        IFS=$' \t' read -r -a sources <<< "$value"
+        (( ${#sources[@]} )) || return 0
+        flags=() networks=()
+        for value in "${sources[@]}"; do
+            cidr=$(firewall_wireguard_source "$value") || break
+            networks+=("${cidr#* }")
+            flags+=(--allow "${cidr#* }")
+        done
+        if (( ${#networks[@]} == ${#sources[@]} )); then break; fi
+    done
+    (( ${#flags[@]} && ${#networks[@]} == ${#sources[@]} )) || return 1
+    if [[ $operation == command ]]; then
+        printf '\n%s\n' '在落地机的另一终端运行以下命令。已登录 root 时可省略 sudo。'
+        wireguard_firewall_command_line "$port" "${flags[@]}"
+        menu_read '按 Enter 返回：' answer
+        return
+    fi
+    menu_text "UDP $port 将只允许来源 ${networks[*]}。请核对线路机的出口 IP，已有的云安全组和其他防火墙规则仍需放行。" 0 ''
+    menu_confirm '应用此来源限制？[yes/N]：' answer || return 1
+    [[ $answer == yes ]] || return 0
+    if ! command -v nft >/dev/null; then
+        menu_confirm '缺少 nft，请安装 nftables？[yes/N]：' package || return 1
+        [[ $package == yes ]] || return 0
+        install_dependency_packages nftables || return 1
+    fi
+    menu_execute 'WireGuard UDP 来源限制' firewall wireguard apply "$port" "${flags[@]}"
+)
+
+menu_wireguard_firewall() {
+    local port=${1:-51820}
+    local guide=$'填写落地机实际看到的线路机来源 IP。该限制适用于所选 UDP 端口。\n本机规则即时生效，重启或防火墙重载后请重新检查。'
+    if ! (require_port "$port") 2>/dev/null; then port=51820; fi
+    menu_page 'WireGuard UDP 来源限制' '返回' --guide "$guide" \
+        "应用来源限制|menu_wireguard_firewall_action apply $port" \
+        "生成一键命令|menu_wireguard_firewall_action command $port" \
+        "查看当前限制|menu_wireguard_firewall_action show $port" \
+        "移除来源限制|menu_wireguard_firewall_action remove $port"
+}
+
 menu_wireguard() {
-    local guide=$'落地机部署后，在线路机导入待配对链接，再回落地机用 3 登记回传链接。\n已登记的对端可选 5 导出配对链接，或选 6 导出标准 WireGuard 配置模板。'
+    local guide=$'落地机部署后，在线路机导入待配对链接，再回落地机用 3 登记回传链接。\n用 11 限制 WireGuard UDP 来源，或生成一键命令。'
     local export_prompt='节点名 落地地址 [对端公钥]（用空格分隔，多对端时须填公钥）'
     menu_page 'WireGuard 管理' '返回' --guide "$guide" \
         '列出 WireGuard 节点与出站|wireguard list' \
@@ -4936,16 +5106,26 @@ menu_wireguard() {
         '生成或导出线路机未绑定配对链接|wireguard relay-link||yes' \
         '系统 WireGuard（供 SOCKS5 使用）|menu_system_wireguard' \
         '导出落地机待配对链接|wireguard invite|节点名 [落地地址]' \
-        '导出线路机回传链接|wireguard relay-link upstream'
+        '导出线路机回传链接|wireguard relay-link upstream' \
+        '限制 WireGuard UDP 来源|menu_wireguard_firewall'
+}
+
+menu_system_wireguard_firewall() {
+    local port=
+    if [[ -f $SYSTEM_WG_CONFIG && ! -L $SYSTEM_WG_CONFIG ]]; then
+        port=$(awk '$1 == "ListenPort" && $2 == "=" {print $3; exit}' "$SYSTEM_WG_CONFIG") || port=
+    fi
+    menu_wireguard_firewall "${port:-51820}"
 }
 
 menu_system_wireguard() {
-    local guide=$'先在线路机取公钥，再在落地机填公钥并导出配对链接，最后回到线路机导入。\n确认两台主机通过隧道 IP 互通后，在落地机选 9 → 3 → 2 → 2 部署 SOCKS5。\n请在落地机的防火墙或云安全组放行所用 UDP 端口，默认 51820。'
+    local guide=$'先在线路机取公钥，再在落地机填公钥并导出配对链接，最后回到线路机导入。\n确认两台主机通过隧道 IP 互通后，在落地机选 9 → 3 → 2 → 2 部署 SOCKS5。\n请放行所用 UDP 端口。若需限制来源，选 5 设置或生成一键命令。'
     menu_page '系统 WireGuard（供 SOCKS5 使用）' '返回' --guide "$guide" \
         '在线路机生成或查看公钥|wireguard system key||yes' \
         '在落地机启动隧道并导出配对链接|wireguard system listen|线路机公钥 落地地址 [UDP 端口]（用空格分隔）|yes' \
         '在线路机导入配对链接|wireguard system connect|wireguard-system:// 配对链接|yes' \
-        '查看系统 WireGuard 状态|wireguard system status'
+        '查看系统 WireGuard 状态|wireguard system status' \
+        '限制系统 WireGuard UDP 来源|menu_system_wireguard_firewall'
 }
 
 wizard_host_status() (
@@ -5596,6 +5776,25 @@ menu_wizard_exit_link() {
     fi
 }
 
+menu_wizard_exit_source() {
+    local tag=$1 node=$2 protocol security listen current value source
+    local -a fields
+    mapfile -t fields < <(jq -r '.protocol, .security, .listen, .source' <<< "$node")
+    protocol=${fields[0]} security=${fields[1]} listen=${fields[2]} current=${fields[3]}
+    if [[ $protocol == socks && $security == tls ]]; then protocol=socks-tls; fi
+    menu_screen '设置允许的线路机来源'
+    menu_exit_source_hint "$protocol"
+    if [[ -n $current ]]; then printf '当前允许的来源 %s\n' "$current"; fi
+    while menu_read '允许的线路机来源 IP 或 CIDR（留空返回）：' value; do
+        [[ -n $value ]] || return 0
+        if source=$(exit_allowed_source "$listen" "$value" "$protocol"); then
+            menu_wizard_change "落地节点 $tag 将只转发来自 $source 的流量，Xray 可能短暂重启。" wizard exit-source "$tag" "$source"
+            return
+        fi
+    done
+    return 1
+}
+
 menu_wizard_do() {
     local operation=$1 tag=$2 role=$3 node value answer host security protocol port user upstream suggested status
     local -a fields
@@ -5645,13 +5844,8 @@ menu_wizard_do() {
             ;;
         exit-link|invite) menu_wizard_exit_link "$tag" "$node" "$operation" ;;
         pair) menu_pair_wireguard "$tag" ;;
-        source)
-            menu_screen '设置允许的线路机地址'
-            menu_read '线路机来源 IP 或 CIDR（留空返回）：' value || return 1
-            if [[ -n $value ]]; then
-                menu_wizard_change "落地节点 $tag 将只允许 $value 转发，Xray 可能短暂重启。" wizard exit-source "$tag" "$value"
-            fi
-            ;;
+        wg-firewall) menu_wireguard_firewall "$port" ;;
+        source) menu_wizard_exit_source "$tag" "$node" ;;
         probe)
             menu_screen '测试实际联通'
             if [[ $role == exit ]]; then
@@ -5721,9 +5915,10 @@ menu_wizard_links() {
             if jq -e '.protocol == "wireguard"' <<< "$node" >/dev/null; then
                 choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"
                           "为新线路机导出待配对链接|menu_wizard_do invite $tag $role"
+                          "限制 WireGuard UDP 来源|menu_wizard_do wg-firewall $tag $role"
                           "设置直连出站|menu_wizard_do route $tag $role")
             else
-                choices+=("允许的线路机来源地址|menu_wizard_do source $tag $role")
+                choices+=("允许的线路机来源 IP 或 CIDR|menu_wizard_do source $tag $role")
             fi
             ;;
         standalone)
@@ -5867,6 +6062,8 @@ menu_wizard_node() {
         if [[ $role == exit ]]; then
             if [[ $protocol == wireguard && $operation != pair ]]; then choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"); fi
             choices+=("重新导出落地机链接|menu_wizard_do exit-link $tag $role")
+            if [[ $protocol == wireguard ]]; then choices+=("限制 WireGuard UDP 来源|menu_wizard_do wg-firewall $tag $role")
+            else choices+=("允许的线路机来源 IP 或 CIDR|menu_wizard_do source $tag $role"); fi
         fi
         choices+=("创建其他$(menu_wizard_role_name "$role")|menu_wizard_new_role $role")
         if menu_page "$title" '返回' --step --guide "$guide" "${choices[@]}"; then continue; else status=$?; fi
@@ -6203,6 +6400,16 @@ main() {
                 *) usage_error "未知密钥类型 $1" ;;
             esac
             ;;
+        firewall)
+            if [[ ${1:-} == wireguard ]]; then
+                require_root
+                need flock
+                new_workdir
+                lock_manager
+                firewall_wireguard_command "${@:2}"
+                return
+            fi
+            ;;
         wireguard)
             case "${1:-}/$#" in
                 system/*)
@@ -6227,7 +6434,7 @@ main() {
             esac
             ;;
         install|update|uninstall|init|backup|backups|restore|rollback|start|stop|restart|status|test|log|core|\
-        list|add|info|edit|delete|disable|enable|url|qr|user|outbound|route|dns|config|cert|firewall) ;;
+        list|add|info|edit|delete|disable|enable|url|qr|user|outbound|route|dns|config|cert) ;;
         *) usage_error "未知命令 $action" ;;
     esac
 
