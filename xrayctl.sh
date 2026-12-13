@@ -3705,7 +3705,8 @@ HELP
         delete|enable|disable) printf '用法：bash xrayctl.sh %s TAG\n' "$topic" ;;
         url)
             printf '%s\n' '用法：bash xrayctl.sh url TAG USER [--base64]' \
-                '--base64 编码整条链接，供 v2rayN 等支持 Base64 文本的客户端从剪贴板导入。'
+                '默认输出单条分享链接，例如 vless://…。' \
+                '--base64 输出整条链接编码后的文本，供 v2rayN 等支持该格式的客户端从剪贴板导入。'
             ;;
         qr) printf '用法：bash xrayctl.sh qr TAG USER\n' ;;
         user)
@@ -4853,8 +4854,8 @@ menu_user_action() {
 }
 
 menu_node_action() {
-    local operation=$1 tag=${2:-} format=${3:-} scope=all member
-    if [[ $operation == @(url|qr) ]]; then scope=link; fi
+    local operation=$1 tag=${2:-} scope=all member
+    if [[ $operation == @(url|url-base64|qr) ]]; then scope=link; fi
     if [[ -z $tag ]]; then
         if menu_pick_page tag '选择节点' menu_node_rows "$scope"; then :; else [[ $? == 2 ]]; return; fi
     fi
@@ -4866,7 +4867,7 @@ menu_node_action() {
                 "启用节点|menu_node_action enable $tag" \
                 "禁用节点|menu_node_action disable $tag" \
                 "删除节点|menu_node_action delete $tag" \
-                "生成连接链接|menu_node_action url $tag" \
+                "导出单条分享链接|menu_node_action url $tag" \
                 "生成二维码|menu_node_action qr $tag" || [[ $? == 2 ]]
             ;;
         info) menu_execute '查看节点' info "$tag" ;;
@@ -4876,21 +4877,12 @@ menu_node_action() {
                 "替换节点配置|menu_node_edit_field json $tag" || [[ $? == 2 ]]
             ;;
         delete) menu_wizard_change "删除节点 $tag。" delete "$tag" ;;
-        url|qr)
-            if menu_pick_user member "$tag" "$operation"; then :; else [[ $? == 2 ]]; return; fi
-            if [[ $operation == qr ]]; then menu_execute '生成二维码' qr -- "$tag" "$member"; return; fi
-            if [[ -z $format ]]; then
-                menu_screen '连接链接格式'
-                menu_item 1 '标准连接链接'
-                menu_item 2 'Base64 文本（剪贴板导入）'
-                menu_item 0 '返回'
-                menu_read '格式 [1]：' format || return 1
-            fi
-            case "${format:-1}" in
-                1) menu_execute '生成连接链接' url -- "$tag" "$member" ;;
-                2) menu_execute '导出 Base64 文本' url --base64 -- "$tag" "$member" ;;
-                0) return 0 ;;
-                *) print_error '请选择列出的格式'; return 1 ;;
+        url|url-base64|qr)
+            if menu_pick_user member "$tag" url; then :; else [[ $? == 2 ]]; return; fi
+            case "$operation" in
+                url) menu_execute '单条分享链接' url -- "$tag" "$member" ;;
+                url-base64) menu_execute 'v2rayN 剪贴板文本（整条链接 Base64）' url --base64 -- "$tag" "$member" ;;
+                qr) menu_execute '生成二维码' qr -- "$tag" "$member" ;;
             esac
             ;;
         *) menu_execute '节点配置结果' "$operation" "$tag" ;;
@@ -4926,8 +4918,9 @@ menu_nodes() {
         '启用节点|menu_node_action enable' \
         '禁用节点|menu_node_action disable' \
         '删除节点|menu_node_action delete' \
-        '生成连接链接|menu_node_action url' \
-        '生成二维码|menu_node_action qr'
+        '导出单条分享链接|menu_node_action url' \
+        '生成二维码|menu_node_action qr' \
+        '导出 v2rayN 剪贴板文本（整条链接 Base64）|menu_node_action url-base64'
 }
 
 menu_users() {
@@ -6735,12 +6728,12 @@ menu_wizard_do() {
             if [[ $protocol == vmess ]]; then
                 menu_wizard_change "VMess 地址为 ${host:-待配置}。显示节点 $tag 的客户端凭据。" info "$tag" --show-secret
             elif [[ -n $user ]]; then
-                menu_node_action url "$tag" 1
+                menu_node_action url "$tag"
             else
                 menu_execute '查看节点参数' info "$tag"
             fi
             ;;
-        export-base64) menu_node_action url "$tag" 2 ;;
+        export-base64) menu_node_action url-base64 "$tag" ;;
         upstream) menu_wizard_upstream "$tag" "$upstream" ;;
         route) menu_wizard_route "$tag" "$role" "${suggested:-$upstream}" ;;
         routes) menu_manage_route list '核对路由规则' ;;
@@ -6836,7 +6829,7 @@ menu_wizard_links() {
     choices+=("测试实际联通|menu_wizard_do probe $tag $role")
     if [[ $role != exit ]] && jq -e '.link == "ready" and .protocol == "vless" and
         .transport == "xhttp" and .security == "tls"' <<< "$node" >/dev/null; then
-        choices+=("导出 Base64 文本（v2rayN 剪贴板导入）|menu_wizard_do export-base64 $tag $role")
+        choices+=("导出 v2rayN 剪贴板文本（整条链接 Base64）|menu_wizard_do export-base64 $tag $role")
     fi
     menu_page "连接与路由 · $tag" '返回' --step "${choices[@]}" || [[ $? == 2 ]]
 }
