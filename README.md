@@ -27,7 +27,7 @@
 
 数字菜单里的「列出…」和已有项目选择页按终端高度调整页容量，每页最多 10 项。长名称和说明会缩短显示，选中后可查看完整信息。输入本页序号选择，按 `n` 翻到下一页、`p` 返回上一页、`0` 返回。在 `4`「用户与流量管理」中，管理账号时先选用户或输入用户名，再选节点。从 `2`「节点」导出链接、生成二维码或管理 WireGuard 对端时先选节点。多个节点匹配部署角色时，可在节点选择页按 `a` 新建节点。新增节点、出站或用户时，直接回车可使用建议名称。
 
-「配对已登记」表示落地机已经保存对端。通过「测试实际联通」，可以从独立节点或线路机所在主机建立临时客户端，通过所选入站向指定 HTTP(S) 地址发送请求。请求失败时，结果页会显示 curl 退出码和可识别的入站错误。如果域名请求超时且未发现入站错误，脚本会尝试用本机解析到的 IPv4 对照测试同一站点，并保留 TLS 域名校验。只有原始请求成功才会生成验证凭据。验证双 VPS 转发时，在线路机执行测试，再把生成的凭据粘贴到落地机进度页的联通验证操作。生成和校验凭据需要 Python 3，请在五分钟内导入。公网入口仍需用外部客户端验证。
+「配对已登记」表示落地机已经保存对端。通过「测试实际联通」，可以从独立节点或线路机所在主机建立临时客户端，通过所选入站向指定 HTTP(S) 地址发送请求。请求失败时，结果页会显示 curl 退出码和可识别的入站错误。如果域名请求超时或 TLS 握手中断（curl 28 或 35），且未收到 HTTP 状态码、未发现入站错误，脚本会尝试用本机解析到的 IPv4 对照测试同一站点，保留 TLS 域名校验。只有原始请求成功才会生成验证凭据。验证双 VPS 转发时，在线路机执行测试，再把生成的凭据粘贴到落地机进度页的联通验证操作。生成和校验凭据需要 Python 3，请在五分钟内导入。公网入口仍需用外部客户端验证。
 
 命令行可用 `bash xrayctl.sh help wizard` 查看检查、修复和测试命令。比如 `sudo bash xrayctl.sh wizard inspect entry` 查看节点状态，`sudo bash xrayctl.sh wizard node entry --port 1081` 修改入站端口。
 
@@ -42,6 +42,23 @@ bash xrayctl.sh ipv6 show
 sudo bash xrayctl.sh ipv6 disable --yes
 sudo bash xrayctl.sh ipv6 enable --yes
 ```
+
+### 原生 WireGuard 落地机关闭 IPv6 后如何恢复转发
+
+即使用 IPv4 连接落地机，线路机的双栈 WireGuard 出站也可能为目标网站选择 IPv6。落地机关闭 IPv6 后，这类请求可能在 TLS 握手时中断。若「测试实际联通」显示 curl 35 或 28，且同一站点的 IPv4 对照成功，可按以下步骤处理。
+
+1. 在**线路机**选 `9 → 2`，进入对应节点的「连接与路由」，选「WireGuard 出站改为仅 IPv4」并确认。无需重新配对，也无需关闭线路机的 IPv6。
+2. 重新执行「测试实际联通」。如果连 IPv4 对照也失败，请先检查落地机的 IPv4 出网、两端的 WireGuard 地址和 UDP 端口。
+
+命令行可先用 `wizard nodes` 查看线路节点名（`tag`）和出站名（`upstream`）。将下面的 `entry` 和 `upstream` 换成实际名称。
+
+```bash
+sudo bash xrayctl.sh wizard nodes
+sudo bash xrayctl.sh wireguard mode upstream ipv4
+sudo bash xrayctl.sh wizard probe entry
+```
+
+切换会影响共用该出站的所有节点。仅 IPv4 模式要求落地地址为 IPv4 或有 A 记录的域名，无法转发纯 IPv6 目标。若原落地地址为 IPv6，请先用落地机的 IPv4 导出并导入已配对链接。新导入的链接默认使用双栈。落地机恢复 IPv6 出网后，可在同一菜单恢复双栈，或执行 `sudo bash xrayctl.sh wireguard mode upstream dual`。
 
 ## 单节点部署
 
