@@ -4158,12 +4158,21 @@ member_command() {
         delete/2|enable/2|disable/2) ;;
         bind/4|unbind/4) tag=$3; user=$4; require_tag "$tag"; [[ -n $user ]] || usage_error '缺少用户名' ;;
         provision/*)
-            (( $# >= 3 )) || usage_error '用法：member provision NAME TAG [TAG ...]'
+            local readable=no
+            if [[ ${3-} == --text ]]; then
+                readable=yes
+                set -- "$op" "$name" "${@:4}"
+            fi
+            (( $# >= 3 )) || usage_error '用法：member provision NAME [--text] TAG [TAG ...]'
             require_tag "$name"
             jq -e --arg name "$name" '.members[$name] != null' "$STATE" >/dev/null || die '成员不存在'
             [[ -z $(printf '%s\n' "${@:3}" | sort | uniq -d) ]] || die '节点重复'
             change_state member_provision "$name" "${@:3}" || return 1
-            member_command show "$name"
+            if [[ $readable == yes ]]; then
+                member_command show "$name" | format_config_details
+            else
+                member_command show "$name"
+            fi
             return ;;
         *) show_help member; usage_error '成员操作或参数无效' ;;
     esac
@@ -4602,8 +4611,9 @@ HELP
       member add NAME [--remark 备注] | member remark NAME 备注
       member {show|delete|enable|disable} NAME
       member {bind|unbind} NAME TAG USER
-      member provision NAME TAG [TAG ...]
+      member provision NAME [--text] TAG [TAG ...]
 成员名采用节点名规则。批量启停作用于所有关联账号，删除成员前先解绑。
+批量创建时加 --text 可按字段阅读结果。
 HELP
             ;;
         traffic)
@@ -5311,6 +5321,63 @@ menu_list_table() {
     done
 }
 
+format_config_details() {
+    jq -r '
+        def clean: gsub("[[:cntrl:]]"; "?");
+        def caption:
+            . as $key | ({
+                tag:"名称", protocol:"协议", listen:"监听地址", port:"端口", address:"地址",
+                inbounds:"入站", outbounds:"出站", outboundTag:"目标出站", balancerTag:"负载均衡",
+                inboundTag:"匹配入站", routing:"路由", rules:"规则", balancers:"负载均衡组", ruleTag:"规则名称",
+                type:"类型", domain:"匹配域名", ip:"匹配目标 IP", sourceIP:"匹配来源 IP", source:"匹配来源 IP",
+                dns:"DNS", servers:"服务器", hosts:"地址映射", queryStrategy:"查询策略",
+                domains:"域名列表", expectIPs:"预期 IP", skipFallback:"跳过备用查询", disableCache:"禁用缓存",
+                log:"日志", loglevel:"日志级别", settings:"连接设置", streamSettings:"传输设置",
+                network:"网络", security:"安全", serverName:"服务器名称", domainStrategy:"域名策略",
+                flow:"流控", method:"加密方式", auth:"认证方式", udp:"允许 UDP",
+                clients:"客户端", accounts:"账号", user:"用户", email:"账号标识",
+                name:"名称", remark:"备注", enabled:"启用", peers:"对端", endpoint:"对端地址",
+                publicKey:"公钥", privateKey:"私钥", secretKey:"密钥", slot:"隧道编号",
+                allowedIPs:"允许的 IP", sendThrough:"源地址", password:"密码", pass:"密码", id:"UUID"
+            }[$key] // $key) | clean;
+        def value:
+            if . == null then "未设置"
+            elif . == true then "是"
+            elif . == false then "否"
+            elif . == "***" then "已隐藏"
+            elif . == "" then "（空）"
+            else tostring | clean end;
+        def collection: type == "object" or type == "array";
+        def group: collection and length > 0;
+        def ordered_fields:
+            to_entries | sort_by(.key as $key | (["tag", "protocol", "listen", "port"] | index($key)) // 4);
+        def render($indent):
+            if type == "object" and length > 0 then
+                ordered_fields[] | .value as $value | ($indent + (.key | caption)) as $label
+                | if $value | group then $label, ($value | render($indent + "  "))
+                  elif $value | collection then $label + "  无"
+                  else $label + "  " + ($value | value) end
+            elif type == "array" and length > 0 then
+                to_entries[] | .value as $value
+                | if $value | group then "\($indent)[\(.key + 1)]", ($value | render($indent + "  "))
+                  elif $value | collection then $indent + "- 无"
+                  else $indent + "- " + ($value | value) end
+            elif collection then $indent + "无记录"
+            else $indent + value end;
+        (if type == "array" and length == 1 and (.[0] | type) == "object" then .[0] else . end)
+        | render("")
+    ' "$@"
+}
+
+menu_detail_result() {
+    local kind=$1 output=$2
+    case "$kind/$output" in
+        host/*) menu_wizard_host_guide "$output" full ;;
+        dns/'{}') printf '%s\n' '未设置自定义 DNS。' ;;
+        *) format_config_details <<< "$output" ;;
+    esac
+}
+
 menu_show_result() {
     local title=$1 status=$2 action=$3 term_rows term_cols available offset index used width height choice line
     local page=0 direction=1 first=0 start end previous next pair_tag=${5:-}
@@ -5400,15 +5467,16 @@ menu_show_result() {
 }
 
 menu_execute() {
-    local title=$1 action status=0 arg term_rows term_cols plain_output list_subject= next_step= result_page=first
+    local title=$1 action status=0 arg term_rows term_cols plain_output list_subject= details= next_step= result_page=first
     shift
     action=$(command_name "$1")
     case "$action/${2-}/${3-}/$#" in
         menu///1) return 0 ;;
         list///1) list_subject=节点 ;;
         user/list/*/3) if (require_tag "$3") 2>/dev/null; then list_subject=用户; fi ;;
-        outbound/list/upstream/3) list_subject=落地机 ;;
-        outbound/list/*/3) if (require_tag "$3") 2>/dev/null; then list_subject=出站; fi ;;
+        outbound/list/*/3|info/*/*/2|info/*/*/3|config/show/*/2|config/show/*/3) details=config ;;
+        dns/show/*/2) details=dns ;;
+        wizard/host/*/2) details=host ;;
         outbound/list//2) list_subject=出站 ;;
         route/list//2) list_subject=路由规则 ;;
         cert/list//2) list_subject=证书 ;;
@@ -5442,6 +5510,15 @@ menu_execute() {
             next_step='确认隧道 IP 能互通后，在落地机选 9 → 3 → 2 → 2。'
             ;;
     esac
+    if [[ -n $details || -n $list_subject ]]; then
+        for arg; do
+            [[ $arg != -- ]] || break
+            if [[ $arg == --help || $arg == -h ]]; then
+                details= list_subject=
+                break
+            fi
+        done
+    fi
     if [[ -n $list_subject ]]; then
         title="列出$list_subject"
         if [[ $(management_state) == fresh ]]; then
@@ -5457,6 +5534,10 @@ menu_execute() {
                 else
                     menu_list_table "$list_subject" <<< "$plain_output"
                 fi
+            fi
+        elif [[ -n $details ]]; then
+            if plain_output=$("$BASH" "$SCRIPT_PATH" "$@"); then
+                menu_detail_result "$details" "$plain_output"
             fi
         elif "$BASH" "$SCRIPT_PATH" "$@" && [[ -n $next_step ]]; then
             printf '\n%s\n' "$next_step"
@@ -5501,6 +5582,13 @@ menu_execute() {
         fi
         cat -- "$menu_output.stderr" >> "$menu_output"
         rm -f -- "$menu_output.stderr"
+    elif [[ -n $details ]]; then
+        if plain_output=$(NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null 2> "$menu_output"); then
+            menu_detail_result "$details" "$plain_output" >> "$menu_output" 2>&1 || status=$?
+        else
+            status=$?
+            printf '%s\n' "$plain_output" >> "$menu_output"
+        fi
     elif [[ $result_page == last && $action == wireguard && ${3-} == listen ]]; then
         plain_output=$(NO_COLOR=1 SYSTEMD_COLORS=0 "$BASH" "$SCRIPT_PATH" "$@" </dev/null 2> "$menu_output") || status=$?
         if (( status == 0 )); then printf '\n%s\n' "$next_step" >> "$menu_output"; fi
@@ -5945,7 +6033,7 @@ menu_member_provision() {
             [[ $result == 2 ]]; return
         fi
     done
-    menu_wizard_change "为 $person 在 ${tags[*]} 创建独立账号。Xray 可能短暂重启。" member provision "$person" "${tags[@]}"
+    menu_wizard_change "为 $person 在 ${tags[*]} 创建独立账号。Xray 可能短暂重启。" member provision "$person" --text "${tags[@]}"
 }
 
 menu_member_action() {
@@ -6156,6 +6244,7 @@ menu_selected_route() (
 
 menu_manage_route() {
     local operation=$1 title=$2 selected_rule destination_rule file fingerprint= answer status=0
+    local detail_filter='(.config.routing.rules // [])[($index - 1)] | if . != null then redact else error("路由规则不存在") end'
     local -a args=()
     if [[ $operation != list && -r $STATE && ! -L $STATE ]]; then
         fingerprint=$(sha256sum -- "$STATE") || return 1
@@ -6165,12 +6254,12 @@ menu_manage_route() {
     case "$operation" in
         list)
             if [[ -n ${menu_output:-} ]]; then
-                node_jq '(.config.routing.rules // [])[($index - 1)] | select(. != null) | redact' \
-                    --argjson index "$selected_rule" "$STATE" > "$menu_output" 2>&1 || status=$?
+                {
+                    node_jq "$detail_filter" --argjson index "$selected_rule" "$STATE" | format_config_details
+                } > "$menu_output" 2>&1 || status=$?
                 menu_show_result "路由规则 $selected_rule" "$status" route
             else
-                node_jq '(.config.routing.rules // [])[($index - 1)] | select(. != null) | redact' \
-                    --argjson index "$selected_rule" "$STATE"
+                node_jq "$detail_filter" --argjson index "$selected_rule" "$STATE" | format_config_details
             fi
             return
             ;;
@@ -7657,14 +7746,21 @@ menu_wizard_row() {
 }
 
 menu_wizard_host_guide() {
-    local summary=$1
+    local summary=$1 detail=${2:-}
     local -A labels=(
         [ready]='已就绪' [missing]='缺失' [valid]='校验通过' [invalid]='校验失败'
         [drift]='与管理配置不一致' [unchecked]='待校验' [unsupported]='无法连接 systemd'
         [active]='已启动' [inactive]='已停止' [failed]='启动失败' [unknown]='待检查'
+        [fresh]='尚未部署' [initial]='等待配置' [managed]='已管理' [partial]='文件缺失'
+        [external]='由外部管理' [uninstalled]='已卸载' [pending]='等待恢复'
+        [activating]='启动中' [deactivating]='停止中' [reloading]='重新加载中'
     )
     local field value label
     local -a fields=(core assets config service) titles=(内核 Geo数据 配置 服务)
+    if [[ $detail == full ]]; then
+        fields=(state system dependencies core assets unit config service)
+        titles=(部署状态 系统环境 依赖 内核 Geo数据 服务文件 配置 服务)
+    fi
     menu_wizard_row '检查项目' '状态'
     for field in "${!fields[@]}"; do
         value=$(jq -r --arg key "${fields[field]}" '.[$key] // "unknown"' <<< "$summary") || return 1

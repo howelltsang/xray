@@ -27,6 +27,8 @@
 
 数字菜单里的「列出…」和已有项目选择页按终端高度调整页容量，每页最多 10 项。长名称和说明会缩短显示，选中后可查看完整信息。输入本页序号选择，按 `n` 翻到下一页、`p` 返回上一页、`0` 返回。在 `4`「用户与流量管理」中，管理账号时先选用户或输入用户名，再选节点。从 `2`「节点」导出链接、生成二维码或管理 WireGuard 对端时先选节点。多个节点匹配部署角色时，可在节点选择页按 `a` 新建节点。新增节点、出站或用户时，直接回车可使用建议名称。
 
+节点、出站、路由、DNS 和完整配置在菜单中按字段分组显示，长详情可以翻页。用 `2 → 3` 查看节点，`3 → 5` 查看出站，`5 → 1 → 1` 查看路由，`5 → 2 → 1` 查看 DNS，`5 → 3 → 1` 查看完整配置。需要在命令行获取 JSON 时，可使用 `info TAG`、`outbound list [TAG]`、`route list`、`dns show` 或 `config show`。
+
 「配对已登记」表示落地机已经保存对端。通过「测试实际联通」，可以从独立节点或线路机所在主机建立临时客户端，通过所选入站向指定 HTTP(S) 地址发送请求。请求失败时，结果页会显示 curl 退出码和可识别的入站错误。如果域名请求超时或 TLS 握手中断（curl 28 或 35），且未收到 HTTP 状态码、未发现入站错误，脚本会尝试用本机解析到的 IPv4 对照测试同一站点，保留 TLS 域名校验。只有原始请求成功才会生成验证凭据。验证双 VPS 转发时，在线路机执行测试，再把生成的凭据粘贴到落地机进度页的联通验证操作。生成和校验凭据需要 Python 3，请在五分钟内导入。公网入口仍需用外部客户端验证。
 
 命令行可用 `bash xrayctl.sh help wizard` 查看检查、修复和测试命令。比如 `sudo bash xrayctl.sh wizard inspect entry` 查看节点状态，`sudo bash xrayctl.sh wizard node entry --port 1081` 修改入站端口。
@@ -262,6 +264,8 @@ sudo bash xrayctl.sh traffic speed
 ```
 
 用 `member disable xiaoming` 或 `member enable xiaoming` 一次调整所有关联账号。**解除关联不会撤销访问权限**。转交账号时先用 `member unbind xiaoming hk default` 解绑，再绑定给其他成员。历史流量保留原归属。只有空成员可用 `member delete` 删除。更多参数见 `bash xrayctl.sh help member` 和 `bash xrayctl.sh help traffic`。
+
+菜单中批量创建账号后会列出成员和账号明细。命令行运行 `member provision NAME --text TAG [TAG ...]` 可使用同样的显示格式。
 
 ### 统计口径与维护
 
