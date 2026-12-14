@@ -2391,6 +2391,41 @@ wireguard_parse_identity() {
     wireguard_normalize_public_key "${BASH_REMATCH[1]}"
 }
 
+# Accept one copied value. Never extract a key from a partial link or shell command.
+wireguard_parse_peer_input() {
+    local input=$1 allow_key=${2:-yes}
+    local guide='请在线路机选 1 → 10，复制以 wireguard:// 开头且含 ?peer= 的完整回传链接。'
+    wireguard_exit_key= wireguard_relay_key= wireguard_endpoint= wireguard_slot=0
+    input=${input#$'\e[200~'}
+    input=${input%$'\e[201~'}
+    input=${input#$'\xef\xbb\xbf'}
+    input=${input//$'\xe3\x80\x80'/ }
+    input=${input//$'\xc2\xa0'/ }
+    input=${input#"${input%%[![:space:]]*}"}
+    input=${input%"${input##*[![:space:]]}"}
+    case $input in
+        \'*\'|\"*\"|\`*\`) input=${input:1:-1} ;;
+    esac
+    if [[ ${input,,} == xrayctl-check://* ]]; then
+        print_error "这是联通验证凭据，仅用于落地机「测试实际联通」。登记对端或更新出口时，$guide"
+        return 1
+    fi
+    if [[ ${input,,} == wireguard://* ]]; then input=wireguard://${input#*://}; fi
+    if wireguard_parse_link "$input"; then return 0; fi
+    if [[ $allow_key == yes ]]; then
+        if wireguard_relay_key=$(wireguard_parse_identity "$input") ||
+           wireguard_relay_key=$(wireguard_normalize_public_key "$input"); then return 0; fi
+    fi
+    case "$input" in
+        wireguard-system://*) print_error "这是系统 WireGuard 链接。$guide" ;;
+        wireguard://*\?invite=*) print_error "这是落地机的待配对链接，请先在线路机导入。$guide" ;;
+        wireguard://*\?role=relay) print_error "未绑定链接不含落地地址。$guide" ;;
+        *wireguard://*|*\?peer=*) print_error "回传链接格式不完整或混入了其他文字。$guide" ;;
+        *) print_error "无法识别输入。$guide" ;;
+    esac
+    return 1
+}
+
 x25519_encode_key() {
     tail -c 32 | base64 | tr '/+' '_-' | tr -d '=\n'
 }
@@ -2721,14 +2756,11 @@ wireguard_peer_command() {
     esac
     tag=$2
     require_tag "$tag"
-    if [[ $operation == add && $3 == wireguard://* ]]; then
-        if wireguard_parse_link "$3"; then
-            peer=$wireguard_relay_key
-            requested_slot=$wireguard_slot
-            host=${wireguard_endpoint%:*}
-        else
-            peer=$(wireguard_parse_identity "$3") || die '无效的线路机 WireGuard 配对链接'
-        fi
+    if [[ $operation == add ]]; then
+        wireguard_parse_peer_input "$3" || return 1
+        peer=$wireguard_relay_key
+        requested_slot=$wireguard_slot
+        host=${wireguard_endpoint%:*}
     else
         peer=$(wireguard_normalize_public_key "$3") || die '无效的 WireGuard 对端公钥'
     fi
@@ -2750,7 +2782,7 @@ wireguard_peer_command() {
             | if $operation == "remove" then
                 if $existing != null then map(select(.publicKey != $peer)) else error("找不到此 WireGuard 对端") end
               elif $existing != null then
-                if $requested == 0 then error("此 WireGuard 对端已存在")
+                if $requested == 0 then error("此 WireGuard 对端已存在。更新出口请在线路机选 1 → 10 导出回传链接，再到落地机登记")
                 elif ($existing | wg_slot) == $requested then .
                 else error("此 WireGuard 对端已使用其他隧道地址") end
               else
@@ -3739,7 +3771,10 @@ wizard_export_probe_receipt() {
         *) return 0 ;;
     esac
     signature=$(wizard_probe_hmac "$WORK/wizard-receipt-key" "$payload") || return 1
-    printf '线路机联通验证凭据。请粘贴到落地机的配置向导。\n%s&mac=%s\n' "$payload" "$signature"
+    if [[ $kind == wireguard ]]; then
+        printf '%s\n' '如需登记对端或更新出口，请在线路机选 1 → 10 导出 wireguard:// 回传链接，交给落地机 1 → 3。'
+    fi
+    printf '线路机联通验证凭据。请在 5 分钟内粘贴到落地机 9 → 3 → 连接与路由 → 测试实际联通。\n%s&mac=%s\n' "$payload" "$signature"
 }
 
 wizard_wg_verify_receipt() {
@@ -3795,7 +3830,10 @@ wizard_import_probe_receipt() {
     local tcp_pattern='^xrayctl-check://(trojan|socks|socks-tls)/(\[[A-Fa-f0-9:.]+\]|[A-Za-z0-9.-]+):([1-9][0-9]{0,4})\?user=(-|[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})$'
     (( $# == 2 )) || usage_error '用法：wizard verify TAG RECEIPT'
     require_tag "$tag"
-    [[ $proof =~ ^(.+)\&time=([1-9][0-9]{9})\&mac=([a-f0-9]{64})$ ]] || die '请输入线路机测试通过后生成的联通验证凭据'
+    if [[ $proof == wireguard://* ]]; then
+        die '请在落地机 1 → 3 登记线路机回传链接。此处需要线路机测试通过后生成的 xrayctl-check:// 联通验证凭据'
+    fi
+    [[ $proof =~ ^(.+)\&time=([1-9][0-9]{9})\&mac=([a-f0-9]{64})$ ]] || die '请输入线路机测试通过后生成的 xrayctl-check:// 联通验证凭据'
     payload=${BASH_REMATCH[1]} timestamp=${BASH_REMATCH[2]} signature=${BASH_REMATCH[3]}
     need python3
     now=$(date +%s) || return 1
@@ -4466,7 +4504,7 @@ create relay 用 --outbound 指定已有落地机出站，与导入链接或上�
 省略上游时会阻断此入口的流量，稍后可用 route TAG OUTBOUND 选择已有出站，或用 relay 导入链接。
 导入原生 WireGuard 链接后，请在落地机登记回传链接。IP 地址将绑定为出口，域名默认走 IPv4。
 probe 从本机通过选中的入站请求 HTTP(S) 地址，默认 https://example.com/。
-verify 在线路机测试成功后，导入属于本落地节点的联通验证凭据。
+verify 在线路机测试成功后，导入属于本落地节点的 xrayctl-check:// 联通验证凭据。它不能用于登记对端。
 repair 补齐已管理实例的缺失文件，缺少内核或 Geo 数据时需要固定版本。
 HELP
             ;;
@@ -4518,6 +4556,7 @@ HELP
 key 在本机生成或查看 xrayctl 线路机公钥。relay-link 可在安装 Xray 前导出线路机的未绑定配对链接。
 invite 导出落地机待配对链接，供线路机 init relay 导入。随后在线路机用 relay-link upstream 导出回传链接，
 在落地机用 peer add 登记。更换地址后重新登记回传链接即可替换同一公钥的绑定。peer list 的 sendThrough 显示绑定。
+回传链接以 wireguard:// 开头，含 ?peer=。测试生成的 xrayctl-check:// 凭据仅供 wizard verify 使用。
 线路机导入 IP 链接时仅走对应地址族，落地机以该 IP 为源地址，须能在本机绑定。域名须有 A 记录，默认走 IPv4，
 由落地机自动选择源 IPv4。使用未绑定链接或公钥添加新对端时按节点的连接地址设置出口。
 mode 用于调整已有出站，ipv4 适用于 IPv4 地址或域名，ipv6 适用于 IPv6 地址。dual 仅适合未绑定单个 IP 的双栈落地机。
@@ -5475,22 +5514,31 @@ menu_execute() {
     menu_show_result "$title" "$status" "$action" "$result_page"
 }
 
-menu_confirm_wireguard_peer() {
-    local tag=$1 link=$2
-    menu_wizard_change "落地节点 $tag 的隧道编号 $wireguard_slot 将使用$(wireguard_egress_hint "$wireguard_endpoint")。若已有出口绑定将替换，Xray 可能短暂重启。" \
-        wireguard peer add "$tag" "$link"
-}
-
 menu_pair_wireguard() {
-    local tag=$1 link wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
-    menu_screen '登记线路机'
-    while IFS= menu_read '线路机回传链接（留空稍后登记）：' link; do
-        [[ -n $link ]] || return 0
-        if wireguard_parse_link "$link"; then
-            menu_confirm_wireguard_peer "$tag" "$link"
-            return
+    local tag=$1 allow_key=${2:-no} link wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
+    local title='登记线路机' prompt='线路机回传链接（留空稍后登记）：'
+    if [[ $allow_key == yes ]]; then
+        title='登记线路机或添加对端'
+        prompt='线路机回传链接或对端公钥（留空返回）：'
+    fi
+    menu_screen "$title"
+    menu_text '更新出口请在线路机选 1 → 10，只复制含 ?peer= 的 wireguard:// 回传链接。' 0 ''
+    while IFS= menu_read "$prompt" link; do
+        [[ -n $link && $link != 0 ]] || return 0
+        if ! wireguard_parse_peer_input "$link" "$allow_key"; then
+            # A wrapped link can leave a bare 43-character key on the next line.
+            allow_key=no
+            prompt='请重新粘贴完整回传链接（留空返回）：'
+            continue
         fi
-        print_error '请输入线路机部署完成后显示的 WireGuard 回传链接。'
+        if [[ -n $wireguard_endpoint ]]; then
+            link=$(wireguard_bound_link "$wireguard_exit_key" "$wireguard_endpoint" "$wireguard_relay_key" "$wireguard_slot")
+            menu_wizard_change "落地节点 $tag 的隧道编号 $wireguard_slot 将使用$(wireguard_egress_hint "$wireguard_endpoint")。若已有出口绑定将替换，Xray 可能短暂重启。" \
+                wireguard peer add "$tag" "$link"
+        else
+            menu_execute "$title" wireguard peer add "$tag" "$wireguard_relay_key"
+        fi
+        return
     done
     return 1
 }
@@ -7075,24 +7123,14 @@ menu_wireguard_export_selected() {
 }
 
 menu_wireguard_landing_action() {
-    local operation=$1 tag=${2:-} wg_landing_row wg_chosen_peer link status
-    local wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
+    local operation=$1 tag=${2:-} wg_landing_row wg_chosen_peer status
     if [[ -z $tag ]]; then
         menu_pick_page wg_landing_row '选择 WireGuard 落地节点' --empty '没有 WireGuard 落地节点。' \
             menu_wireguard_target_rows inbound || { status=$?; [[ $status == 2 ]]; return; }
         tag=${wg_landing_row#*/}
     fi
     case "$operation" in
-        add)
-            menu_screen '登记线路机或添加对端'
-            IFS= menu_read '线路机回传链接或对端公钥（留空返回）：' link || return 1
-            [[ -n $link ]] || return 0
-            if wireguard_parse_link "$link"; then
-                menu_confirm_wireguard_peer "$tag" "$link"
-            else
-                menu_execute '登记线路机或添加对端' wireguard peer add "$tag" "$link"
-            fi
-            ;;
+        add) menu_pair_wireguard "$tag" yes ;;
         invite) menu_wireguard_export_selected invite "$tag" ;;
         *)
             menu_pick_page wg_chosen_peer "选择 WireGuard 对端 · $tag" --empty '此落地节点没有已登记的对端。' \
@@ -7874,7 +7912,7 @@ menu_wizard_do() {
         probe)
             menu_screen '测试实际联通'
             if [[ $role == exit ]]; then
-                printf '%s\n' '在线路机的配置向导完成实际转发测试，然后复制它输出的验证凭据。'
+                printf '%s\n' '在线路机测试实际联通，复制测试通过后生成的 xrayctl-check:// 验证凭据。'
                 menu_read '线路机的联通验证凭据（留空返回）：' value || return 1
                 [[ -n $value ]] || return 0
                 if menu_wizard_test_tools "$role"; then
