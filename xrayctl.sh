@@ -16,6 +16,12 @@ BACKUPS=$BASE/backups
 CORE=/usr/local/bin/xray
 ASSETS=/usr/local/share/xray
 UNIT=/etc/systemd/system/xray.service
+TRAFFIC_FILE=$BASE/traffic.json
+TRAFFIC_WORKER=$BASE/traffic.sh
+TRAFFIC_TIMER=xrayctl-traffic.timer
+TRAFFIC_SERVICE=xrayctl-traffic.service
+TRAFFIC_SOCKET=/run/xrayctl-stats/api.sock
+TRAFFIC_MARKER='# Managed by xrayctl for traffic statistics'
 CERTBOT_ROOT=/etc/letsencrypt
 CERT_RENEW_SERVICE=xrayctl-cert-renew.service
 CERT_RENEW_TIMER=xrayctl-cert-renew.timer
@@ -709,8 +715,72 @@ initial_state() {
 JSON
 }
 
+# State names remain the public names. Only the runtime config gets private emails.
+IFS= read -r -d '' ACCOUNT_FILTERS <<'JQ' || true
+def client_entry($s):
+  . as $n | ($s.wizard_roles[.tag] // "") as $role
+  | (.protocol | IN("vless","vmess","trojan","shadowsocks","http","socks"))
+    and $role != "exit"
+    and ($role != "" or (.protocol != "trojan" and .protocol != "socks") or
+      (any($s.config.routing.rules[]?; .inboundTag == [$n.tag] and (.sourceIP // .source) != null) | not))
+    and (.protocol != "shadowsocks" or
+      ((.settings.method | IN("2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm")) and
+       all(.settings.clients[]?; .address == null)));
+def login_protocol: .protocol == "socks" or .protocol == "http";
+def account_rows:
+  . as $s | .config.inbounds[] as $n
+  | ($n | login_protocol) as $login
+  | ($n | client_entry($s)) as $entry
+  | $n.settings[if $login then "accounts" else "clients" end][]?
+  | (.email // .user) as $user | select($user | type == "string")
+  | {tag:$n.tag, user:$user, login:$login, entry:$entry, level:(.level // $n.settings.userLevel // 0),
+     node_enabled:(($s.disabled_nodes | index($n.tag)) == null),
+     account_enabled:((($s.disabled_users[$n.tag] // []) | index($user)) == null)}
+  | .enabled = (.node_enabled and .account_enabled);
+def stats_key($s):
+  if .login or (.entry | not) then .user
+  else "xc:" + ($s.account_ids[.tag][.user] // error("缺少账号统计标识")) end;
+def stats_config($s):
+  if has("api") or any(.routing.rules[]?; has("user")) or (.routing.script // "") != ""
+    then error("已配置 API、用户路由或路由脚本，无法安全合并流量统计") else . end
+  | [$s | account_rows | select(.entry)] as $accounts
+  | if any($accounts[]; .user == "" or (.user | test(">>>|[[:cntrl:]]")))
+    then error("用户标识不适用于流量统计") else . end
+  | .api = {tag:"xrayctl-stats", listen:$stats_socket, services:["StatsService"]}
+  | .stats //= {}
+  | .policy.system.statsInboundUplink = true | .policy.system.statsInboundDownlink = true
+  | reduce ($accounts[].level | tostring) as $level (.;
+      .policy.levels[$level].statsUserUplink = true | .policy.levels[$level].statsUserDownlink = true)
+  | .inbounds |= map(
+      if client_entry($s) and (login_protocol | not) and (.settings.clients | type == "array")
+      then .tag as $tag | .settings.clients |= map(
+        if (.email // "") == "" then error("缺少统计用户标识：" + $tag)
+        else .email = ({tag:$tag,user:.email,entry:true,login:false} | stats_key($s)) end)
+      else . end);
+JQ
+
+# Keep metadata out of the native Xray config. Deleted accounts never pass their
+# bindings or historical identity on to a newly created account with the same name.
+account_reconcile() {
+    local file=$1 nonce
+    jq -e 'has("members") or .traffic == true or has("account_ids")' "$file" >/dev/null || return 0
+    nonce=$(uuid) || return 1
+    jq -e "$ACCOUNT_FILTERS"'
+      . as $s | [.members[]?.id] as $ids
+      | if ($ids | length) != ($ids | unique | length) then error("成员 ID 重复") else . end
+      | [account_rows | select(.entry)] | to_entries
+      | reduce .[] as $row ($s | del(.bindings,.account_ids);
+          $row.value as $a | $s.bindings[$a.tag][$a.user] as $owner
+          | if $owner != null and $s.members[$owner] != null
+            then .bindings[$a.tag][$a.user] = $owner else . end
+          | if $s.traffic == true or $s.account_ids[$a.tag][$a.user] != null then
+              .account_ids[$a.tag][$a.user] = ($s.account_ids[$a.tag][$a.user] // ($nonce + "-" + ($row.key|tostring)))
+            else . end)
+    ' --arg nonce "$nonce" "$file" > "$WORK/reconciled" && mv -- "$WORK/reconciled" "$file"
+}
+
 render_state() {
-    jq -es '
+    jq -es --arg stats_socket "$TRAFFIC_SOCKET" "$ACCOUNT_FILTERS"'
         def tagged:
             map(.tag | if type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\\z")
                        then . else error("无效 tag") end)
@@ -726,6 +796,8 @@ render_state() {
             else . end;
 
         (if length != 1 or .[0].schema != 1 then error("不支持的状态版本") else .[0] end) as $state
+        | if ($state.billing_day // 1 | type == "number" and . == floor and . >= 1 and . <= 31)
+          then . else error("月结日应为 1–31 的整数") end
         | $state.config as $config
         | if ($config.inbounds | type) != "array" or ($config.outbounds | type) != "array"
           then error("配置需要入站和出站数组") else . end
@@ -756,6 +828,7 @@ render_state() {
                 | select(.inboundTag | length > 0)
               else . end
           ))
+        | if $state.traffic == true then stats_config($state) else . end
     ' -- "$1"
 }
 
@@ -981,6 +1054,391 @@ validate_config() {
     return "$result"
 }
 
+# Traffic snapshots are cumulative and never reset the core's counters.
+# Managed by xrayctl for traffic statistics
+traffic_enabled() {
+    jq -e '.traffic == true' "$1" >/dev/null
+}
+
+traffic_billing_day() {
+    jq -er '.billing_day // 1' "${1:-$STATE}"
+}
+
+# Clamp each calendar month separately, so a short February never shifts March.
+traffic_month_date() {
+    local month=$1 day=$2 last
+    if (( day > 28 )); then
+        last=$(date -d "$month-01 +1 month -1 day" +%d) || return 1
+        if (( day > last )); then day=$last; fi
+    fi
+    printf '%s-%02d\n' "$month" "$day"
+}
+
+# Return the nominal start, boundary and next settlement in server local time.
+# The original YYYY-MM keys still denote cycles starting on the first.
+traffic_calendar() {
+    local day=$1 at=${2:-} today month start next stamp
+    [[ $day =~ ^([1-9]|[12][0-9]|3[01])$ ]] || return 1
+    if [[ -z $at ]]; then at=$(date +%s) || return 1; fi
+    today=$(date -d "@$at" +%F) || return 1
+    month=${today%-*}
+    start=$(traffic_month_date "$month" "$day") || return 1
+    if [[ $today < $start ]]; then
+        next=$start
+        month=$(date -d "$month-01 -1 month" +%Y-%m) || return 1
+        start=$(traffic_month_date "$month" "$day") || return 1
+    else
+        month=$(date -d "$month-01 +1 month" +%Y-%m) || return 1
+        next=$(traffic_month_date "$month" "$day") || return 1
+    fi
+    stamp=$(date -d "$start 00:00" +%s) || return 1
+    if [[ $day == 1 ]]; then start=${start%-*}; fi
+    printf '%s %s %s %s\n' "$at" "$start" "$stamp" "$next"
+}
+
+traffic_invocation() {
+    local id
+    id=$(service show --property=InvocationID --value) || return 1
+    [[ $id =~ ^[a-fA-F0-9]{32}$ && $id != 00000000000000000000000000000000 ]] || return 1
+    printf '%s\n' "$id"
+}
+
+traffic_snapshot() {
+    local invocation now
+    invocation=$(traffic_invocation) || return 1
+    "$CORE" api statsquery --server="unix://$TRAFFIC_SOCKET" -timeout 3 > "$WORK/counters" || return 1
+    [[ $invocation == "$(traffic_invocation)" ]] || return 1
+    now=$(traffic_calendar "$(traffic_billing_day)") || return 1
+    jq -e "$ACCOUNT_FILTERS"'
+      def pair($all; $prefix):
+        {up:($all[$prefix + ">>>traffic>>>uplink"] // 0),
+         down:($all[$prefix + ">>>traffic>>>downlink"] // 0)};
+      if ($query|length) != 1 or ($query[0]|type) != "object" or
+        (($query[0]|has("stat")|not) and $query[0] != {}) or (($query[0].stat // [])|type) != "array"
+        then error("统计响应格式异常") else . end
+      | (reduce $query[0].stat[]? as $c ({}; ($c.value // 0 | tonumber) as $v
+          | if ($c.name|type) != "string" or $v < 0 or $v != ($v|floor) then error("无效流量计数")
+            else .[$c.name] = $v end)) as $all
+      | . as $s | ($now | split(" ")) as $time
+      | [account_rows | select(.enabled) | .key = stats_key($s)] as $users
+      | ($time[0]|tonumber) as $at | ($time[2]|tonumber) as $start
+      | {at:$at,month:$time[1],start:$start,boundary:($at - $start < 60),inv:$inv,
+          rows:[
+            (.config.inbounds[] | select(client_entry($s) and (.tag as $t | $s.disabled_nodes|index($t)) == null)
+             | {kind:"inbound",tag:.tag,key:("inbound>>>" + .tag)}),
+            ($users | group_by(.key)[] | select(any(.[]; .entry))
+             | if length > 1 then {kind:"shared",user:.[0].user,key:("user>>>" + .[0].key),
+                    tags:map(.tag)}
+               else .[0] | $s.bindings[.tag][.user] as $member
+               | {kind:"account",tag,user,id:$s.account_ids[.tag][.user],member:$member,
+                  owner:(if $member != null then $s.members[$member].id else null end),key:("user>>>" + .key)}
+               end)
+          ] | map(. + pair($all; .key))}
+    ' --slurpfile query "$WORK/counters" --arg inv "$invocation" --arg now "$now" "$STATE"
+}
+
+# Counters are global to one Xray invocation. Attribute deltas at collection
+# time; changes of ownership always close the old interval before committing.
+IFS= read -r -d '' TRAFFIC_MATH <<'JQ' || true
+# Changing the billing day does not reopen a past period. Keep the old key
+# until the next local midnight on the newly selected day.
+def period_key($last; $key; $start):
+  if $start != null and $last.at >= $start then $last.month else $key end;
+def increments($old; $new):
+  (if $old.inv == $new.inv then INDEX($old.rows[]; .key) else {} end) as $base
+  | [$new.rows[] | ($base[.key] // {}) as $b
+      | if .up < ($b.up // 0) or .down < ($b.down // 0)
+        then error("同一次运行的计数回退，保留上次记录")
+        else .up -= ($b.up // 0) | .down -= ($b.down // 0) end];
+def combine:
+  group_by([.kind,.tag,.user,.id,.owner,.tags])
+  | map(.[0] + {up:(map(.up)|add),down:(map(.down)|add)});
+JQ
+
+traffic_database() {
+    if [[ -L $TRAFFIC_FILE || ( -e $TRAFFIC_FILE && ! -f $TRAFFIC_FILE ) ]]; then
+        print_error '统计数据路径无效'; return 1
+    fi
+    if [[ -f $TRAFFIC_FILE ]]; then
+        jq -se 'if length == 1 and .[0].version == 1 and (.[0].months|type) == "object" and
+                  (.[0].gaps|type) == "array" and (.[0].last.rows|type) == "array"
+                then .[0] else error("统计记录异常，已保留原文件") end' "$TRAFFIC_FILE"
+    else
+        printf '%s\n' '{"version":1,"months":{},"gaps":[]}'
+    fi
+}
+
+traffic_store() {
+    local sample=$1 closing=${2:-false}
+    traffic_database > "$WORK/ledger" || return 1
+    jq -e "$TRAFFIC_MATH"'
+      .last as $old | ($snapshot[0] | .month = period_key($old;.month;.start)) as $new
+      | increments($old;$new) as $delta
+      | if $old != null and $new.at < $old.at then error("系统时钟倒退，暂不采集") else . end
+      | ($old != null and $old.inv != $new.inv) as $restart
+      | if $restart and $old.closed != true then
+          .gaps += [{from:$old.at,to:$new.at,start:$old.month,end:$new.month,reason:"服务重启，可能漏计"}]
+        else . end
+      | if $old != null and $old.month != $new.month and
+            ($new.boundary != true or $restart or $new.at - $old.at > 3720) and
+            (($restart and $old.closed == true) | not) then
+          .gaps += [{from:$old.at,to:$new.at,start:$old.month,end:$new.month,reason:"跨账期未分摊",rows:$delta}]
+        else
+          (if $new.boundary and $old != null and $old.month != $new.month and ($restart | not)
+           then $old.month else $new.month end) as $m
+          | .months[$m] = (((.months[$m] // []) + $delta) | combine)
+        end
+      | .last = ($new + {closed:$closing})
+    ' --slurpfile snapshot "$sample" --argjson closing "$closing" "$WORK/ledger" > "$WORK/next-ledger" &&
+        atomic_copy "$WORK/next-ledger" "$TRAFFIC_FILE" 0600
+}
+
+traffic_collect() {
+    traffic_snapshot > "$WORK/sample" && traffic_store "$WORK/sample" "${1:-false}"
+}
+
+traffic_before_stop() {
+    if traffic_enabled "$STATE" && service_active; then
+        traffic_collect true || print_error '停止前未能保存流量，本时段可能漏计'
+    fi
+    return 0
+}
+
+traffic_status() {
+    local day=$1 next=$2 last enabled=关闭 timer=未运行 now
+    if traffic_enabled "$STATE"; then enabled=开启; fi
+    if systemctl is-active --quiet "$TRAFFIC_TIMER" 2>/dev/null; then timer=每小时整点; fi
+    printf '流量统计：%s  自动采集：%s\n' "$enabled" "$timer"
+    printf '每月 %s 日零点结算，下一结算日：%s（服务器本地时间）\n' "$day" "$next"
+    if [[ $enabled == 开启 ]]; then
+        if ! service_active; then printf 'Xray 未运行，自动采集暂停。\n'; fi
+        if [[ $timer == 未运行 ]]; then printf '运行 traffic enable 可修复定时任务。\n'; fi
+    fi
+    last=$(jq -r '.last.at // empty' "$WORK/ledger") || return 1
+    if [[ -n $last ]]; then
+        printf '最近成功采集：%s\n' "$(date -d "@$last" '+%F %T %Z')"
+        now=$(date +%s)
+        if [[ $enabled == 开启 ]] && (( now - last > 3720 )); then printf '警告：已超过一小时未更新，请检查服务和定时器。\n'; fi
+    else
+        printf '尚无采集记录。\n'
+    fi
+}
+
+traffic_table() {
+    local view=$1 subject=$2 period=$3 interval=${4:-1}
+    jq -r --slurpfile state "$STATE" --arg view "$view" --arg subject "$subject" --arg period "$period" \
+      --argjson interval "$interval" --arg current "${5:-}" '
+      def size:
+        . / $interval | if . >= 1073741824 then (. / 1073741824), "GiB"
+          elif . >= 1048576 then (. / 1048576), "MiB"
+          elif . >= 1024 then (. / 1024), "KiB" else ., "B" end;
+      def fmt: [size] | ((.[0]*100|round)/100|tostring) + " " + .[1] + (if $view == "speed" then "/s" else "" end);
+      def line($title):
+        (map(.up)|add // 0) as $u | (map(.down)|add // 0) as $d
+        | [$title,($u|fmt),($d|fmt),($u+$d|fmt)] | @tsv;
+      def who:
+        if .member == null then "未关联"
+        elif $state[0].members[.member].id != .owner then .member + "（历史 " + .owner[:6] + "）"
+        else .member + (if ($state[0].members[.member].remark // "") == "" then ""
+                        else " · " + $state[0].members[.member].remark end) end;
+      def table($rows):
+        [$rows[] | select(.kind == "account")
+          | select(if $view == "member" then .member == $subject and
+                     ($state[0].members[$subject] == null or .owner == $state[0].members[$subject].id)
+                   elif $view == "node" then .tag == $subject else true end)] as $a
+        | (if $view|IN("members","month","speed","gaps") then
+             "成员\t上传\t下载\t合计", ($a | group_by(.owner)[] | line(.[0]|who)), ($a | line("可归属账号合计"))
+           else empty end),
+          (if $view|IN("nodes","month","speed","node","gaps") then
+             "节点（账号汇总）\t上传\t下载\t合计", ($a | group_by(.tag)[] | line(.[0].tag)),
+             "原生入站（单独参考）\t上传\t下载\t合计",
+             ($rows[] | select(.kind == "inbound" and ($view != "node" or .tag == $subject)) | [.] | line(.[0].tag))
+           else empty end),
+          (if $view|IN("accounts","member","node","gaps") then
+             "账号 / 成员 / 节点\t上传\t下载\t合计",
+             ($a[] | [.] | line(.[0] | .user + " / " + who + " / " + .tag)),
+             ($a | line("合计"))
+           else empty end),
+          ($rows[] | select(.kind == "shared" and ($view != "node" or (.tags|index($subject)) != null))
+            | [.] | line(.[0] | "同名无法归属 " + .user + " · " + (.tags|join("/"))));
+      def local_time: localtime | strftime("%Y-%m-%d %H:%M:%S");
+      def start_date: if length == 7 then . + "-01" else . end;
+      if $view == "history" then
+        "账期起始日（可归属账号）\t上传\t下载\t合计",
+        (.months|to_entries|sort_by(.key)|reverse[]|.key as $m | [.value[]|select(.kind=="account")]|line($m|start_date))
+      elif $view == "gaps" then
+        if (.gaps|length) == 0 then "无未分摊流量或已知缺口。" else
+          .gaps[] | (.reason + " · " + (.from|local_time) + " 至 " + (.to|local_time)),
+          (if .rows then table(.rows) else empty end) end
+      elif $view == "speed" then table(.rows)
+      else
+        . as $db
+        | (if $period == "" then [$current]
+           else [(.months|keys[]), .last.month?, (.gaps[] | .start,.end)]
+             | map(strings | select(.[:7] == $period)) | unique end) as $keys
+        | if ($keys|length) == 0 then $period + " 没有开始的账期。"
+          else $keys[] as $k
+            | ("流量统计 · 账期自 " + ($k|start_date) + " 起 " + $subject),
+              (if any($db.gaps[]; .start <= $k and .end >= $k) then "本期有统计缺口，请查看 traffic gaps。" else empty end),
+              (if $db.months[$k] == null then "该账期尚无数据。" else table($db.months[$k]) end)
+          end
+      end
+    ' "$WORK/ledger"
+}
+
+traffic_speed() {
+    local key= interval
+    traffic_snapshot > "$WORK/previous" || die '无法读取当前计数'
+    while :; do
+        flock -u "$MANAGER_LOCK_FD" || return 1
+        if [[ -t 0 && -t 1 ]]; then
+            if IFS= read -rsn1 -t 2 key; then
+                case "$key" in q|Q|0|'') return 0 ;; *) continue ;; esac
+            elif [[ $? == 1 ]]; then return 0; fi
+        else sleep 2; fi
+        flock -x "$MANAGER_LOCK_FD" || return 1
+        [[ ! -e $JOURNAL && ! -e $UPDATE_JOURNAL ]] && traffic_enabled "$STATE" &&
+            traffic_snapshot > "$WORK/current" || die '统计已停止或采样失败'
+        interval=$(jq -er --slurpfile old "$WORK/previous" '
+            select(.inv == $old[0].inv and .at > $old[0].at) | .at - $old[0].at
+        ' "$WORK/current") || die '采样期间服务重启或时钟异常，请重试'
+        jq -e "$TRAFFIC_MATH"' {rows:increments($old[0];.)}' \
+            --slurpfile old "$WORK/previous" "$WORK/current" > "$WORK/ledger" || return 1
+        if [[ -t 1 ]]; then printf '\033[H\033[2J'; fi
+        printf '实时速率 · %s 秒平均 · 按 q 返回\n' "$interval"
+        traffic_table speed '' '' "$interval" || return 1
+        [[ -t 0 && -t 1 ]] || return 0
+        mv -- "$WORK/current" "$WORK/previous" || return 1
+    done
+}
+
+traffic_command() {
+    local op=${1:-} subject= period= enabled=no day calendar key start next current
+    if traffic_enabled "$STATE"; then enabled=yes; fi
+    case "$op/$#" in
+        billing-day/2)
+            [[ $2 =~ ^(0?[1-9]|[12][0-9]|3[01])$ ]] || usage_error '月结日应为 1–31 的整数'
+            day=$((10#$2))
+            change_state node_mutate 'if $day == 1 then del(.billing_day) else .billing_day = $day end' \
+                --argjson day "$day" || return 1
+            printf '已保存月结日。已有流量保留在原账期。\n' ;;
+        enable/1)
+            if [[ $enabled == yes ]]; then
+                ensure_no_drift
+                traffic_units on || die '修复定时任务失败'
+            else
+                change_state node_mutate '.traffic = true' || return 1
+            fi
+            printf '已开启每小时采集，按服务器本地时间每月 %s 日零点结算。\n' "$(traffic_billing_day)"
+            if ! service_active; then printf 'Xray 尚未运行，启动后开始统计。\n'; fi
+            return ;;
+        disable/1)
+            if [[ $enabled == yes ]]; then change_state node_mutate 'del(.traffic)' || return 1; fi
+            printf '已关闭统计，保留历史数据。\n'
+            return ;;
+        collect/1|speed/1)
+            [[ $enabled == yes ]] || die '请先运行 traffic enable 或使用 4 → 9 开启统计'
+            service_active || die 'Xray 未运行，无法采集'
+            if [[ $op == speed ]]; then traffic_speed; return; fi
+            traffic_collect || die '采集失败，保留历史数据'
+            printf '流量已保存。\n'
+            return ;;
+        status/1|billing-day/1|history/1|gaps/1) ;;
+        month/1|month/2|nodes/1|nodes/2|members/1|members/2|accounts/1|accounts/2) period=${2-} ;;
+        member/2|member/3|node/2|node/3) subject=$2; require_tag "$subject"; period=${3-} ;;
+        *) show_help traffic; usage_error '流量操作或参数无效' ;;
+    esac
+    [[ -z $period || $period =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]] || usage_error '账期起始月份应为 YYYY-MM'
+    if [[ $enabled == yes && $op != status && $op != billing-day ]]; then
+        service_active && traffic_collect || print_error '当前采集不可用，显示上次保存的数据'
+    fi
+    traffic_database > "$WORK/ledger" || return 1
+    day=$(traffic_billing_day) || return 1
+    calendar=$(traffic_calendar "$day") || return 1
+    read -r _ key start next <<< "$calendar"
+    traffic_status "$day" "$next" || return 1
+    if [[ $op != status && $op != billing-day ]]; then
+        current=$(jq -er "$TRAFFIC_MATH"'period_key(.last;$key;$start)' --arg key "$key" \
+            --argjson start "$start" "$WORK/ledger") || return 1
+        traffic_table "$op" "$subject" "$period" 1 "$current"
+    fi
+}
+
+traffic_owned() {
+    local first
+    [[ -f $1 && ! -L $1 ]] && IFS= read -r first < "$1" && [[ $first == "$TRAFFIC_MARKER" ]]
+}
+
+# A private runtime directory also works with the existing ProtectSystem=strict.
+# Only our own marked units may be replaced or removed.
+traffic_units() {
+    local mode=$1 directory=${UNIT%/*} drop=$UNIT.d/xrayctl-traffic.conf path
+    local timer=$directory/$TRAFFIC_TIMER worker=$directory/$TRAFFIC_SERVICE
+    [[ ! -L $UNIT.d && ! -L $TRAFFIC_WORKER ]] || { print_error '统计任务路径无效'; return 1; }
+    for path in "$drop" "$timer" "$worker"; do
+        if [[ -e $path || -L $path ]]; then
+            traffic_owned "$path" || { print_error "统计单元已被占用：$path"; return 1; }
+        fi
+    done
+    if [[ $mode == check ]]; then return 0; fi
+    if [[ $mode == off ]]; then
+        if [[ -e $timer ]]; then systemctl disable --now "$TRAFFIC_TIMER" >&2 || return 1; fi
+        rm -f -- "$timer" "$worker" "$drop" || return 1
+        if [[ -f $TRAFFIC_WORKER ]] && grep -qxF "$TRAFFIC_MARKER" "$TRAFFIC_WORKER"; then
+            rm -- "$TRAFFIC_WORKER" || return 1
+        fi
+        systemctl daemon-reload >&2
+        return
+    fi
+    [[ -d $BASE && ! -L $BASE && $(stat -c '%u:%a' "$BASE") == "$EUID:700" ]] ||
+        { print_error '统计脚本需要当前账户所有且权限为 0700 的状态目录'; return 1; }
+    if [[ -e $TRAFFIC_WORKER ]] && { [[ ! -f $TRAFFIC_WORKER ]] || ! grep -qxF "$TRAFFIC_MARKER" "$TRAFFIC_WORKER"; }; then
+        print_error '统计脚本路径已被占用'; return 1
+    fi
+    # Installed copies may predate configurable billing. Refresh them before
+    # changing the day, without restarting Xray or changing the hourly timer.
+    if certificate_owned_unit "$directory/$CERT_RENEW_SERVICE"; then
+        [[ -f $CERT_RENEW_WORKER ]] && certificate_private_path "$CERT_RENEW_WORKER" ||
+            { print_error '已有证书续期脚本缺失或权限异常'; return 1; }
+        atomic_copy "$SCRIPT_PATH" "$CERT_RENEW_WORKER" 0700 || return 1
+    fi
+    atomic_copy "$SCRIPT_PATH" "$TRAFFIC_WORKER" 0700 || return 1
+    if [[ $mode == refresh ]]; then return 0; fi
+    mkdir -p -m 0755 -- "$UNIT.d" || return 1
+    printf '%s\n' "$TRAFFIC_MARKER" '[Service]' 'RuntimeDirectory=xrayctl-stats' 'RuntimeDirectoryMode=0700' > "$WORK/drop" || return 1
+    cat > "$WORK/oneshot" <<UNIT || return 1
+$TRAFFIC_MARKER
+[Unit]
+Description=Collect Xrayctl traffic counters
+After=xray.service
+ConditionPathExists=$STATE
+ConditionPathExists=!$BASE/uninstalled
+[Service]
+Type=oneshot
+ExecStart=/bin/bash "$TRAFFIC_WORKER" traffic collect
+UNIT
+    cat > "$WORK/timer" <<UNIT || return 1
+$TRAFFIC_MARKER
+[Unit]
+Description=Collect Xrayctl traffic hourly
+[Timer]
+OnCalendar=*-*-* *:00:00
+AccuracySec=1s
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+    atomic_copy "$WORK/drop" "$drop" 0644 &&
+        atomic_copy "$WORK/oneshot" "$worker" 0644 &&
+        atomic_copy "$WORK/timer" "$timer" 0644 &&
+        systemctl daemon-reload >&2 && systemctl enable --now "$TRAFFIC_TIMER" >&2 &&
+        systemctl is-active --quiet "$TRAFFIC_TIMER"
+}
+
+traffic_sync() {
+    if traffic_enabled "$1"; then traffic_units on; else traffic_units off; fi
+}
+
 write_state() {
     local source=$1 config_render="$WORK/engine-write-config.json"
     render_state "$source" >"$config_render" &&
@@ -1069,6 +1527,7 @@ recover_transactions() {
         jq -es 'if length == 1 and (.[0].old | type) == "object" and (.[0].active | type) == "boolean"
                 then .[0].old else error("无效的配置事务") end' -- "$JOURNAL" >"$old" || return
         active=$(jq -r .active -- "$JOURNAL") || return
+        if jq -e '.traffic_change == true' "$JOURNAL" >/dev/null; then traffic_sync "$old" || return 1; fi
         write_state "$old" &&
             engine_restore_service "$active" &&
             engine_remove_journal "$JOURNAL" || return
@@ -1085,18 +1544,43 @@ change_state() {
     recover_transactions || die '无法恢复中断事务'
     ensure_no_drift
     "$mutator" "$STATE" "$@" >"$candidate" || return
+    account_reconcile "$candidate" || return 1
     render_state "$candidate" >"$candidate_config" || return
     validate_config "$candidate_config" || return
     if engine_json_equal "$STATE" "$candidate"; then
         return 0
     fi
     backup_id=$(create_backup "$STATE") || die '无法备份当前配置'
+    local traffic_change=false billing_change=false
+    if ! jq -e --slurpfile next "$candidate" '(.traffic // false) == ($next[0].traffic // false)' "$STATE" >/dev/null; then
+        traffic_units check || return 1
+        traffic_change=true
+    elif traffic_enabled "$STATE" && [[ $(traffic_billing_day) != "$(traffic_billing_day "$candidate")" ]]; then
+        billing_change=true
+        traffic_units refresh || die '无法更新统计脚本，月结日未修改'
+    fi
     if service_active; then active=true; fi
-    jq -e --argjson active "$active" '{old: ., active: $active}' -- "$STATE" >"$pending" &&
+    # Binding and remark changes don't invalidate connections or require a restart.
+    if [[ $traffic_change == false ]] && engine_json_equal "$CONFIG" "$candidate_config"; then
+        if [[ $active == true ]] && traffic_enabled "$STATE" &&
+            { [[ $billing_change == true ]] || ! jq -e --slurpfile next "$candidate" '
+              def ownership: . as $s | (.bindings // {}) | map_values(map_values(. as $n | $s.members[$n].id));
+              ownership == ($next[0]|ownership)' "$STATE" >/dev/null; }; then
+            traffic_collect || die '无法保存变更前的流量，设置未修改'
+        fi
+        atomic_copy "$candidate" "$STATE" 0600 || return 1
+        printf '配置已提交；备份：%s\n' "$backup_id"
+        return 0
+    fi
+    traffic_before_stop
+    jq -e --argjson active "$active" --argjson change "$traffic_change" \
+        '{old: ., active: $active, traffic_change:$change}' -- "$STATE" >"$pending" &&
         atomic_copy "$pending" "$JOURNAL" 0600 || die '无法持久化配置事务'
-    if atomic_copy "$candidate_config" "$CONFIG" 0640 xray &&
+    if { [[ $traffic_change == false ]] || traffic_sync "$candidate"; } &&
+        atomic_copy "$candidate_config" "$CONFIG" 0640 xray &&
         atomic_copy "$candidate" "$STATE" 0600 &&
-        { [[ $active == false ]] || { service restart && service_healthy; }; }; then
+        { [[ $active == false ]] || { service restart && service_healthy &&
+            { [[ $traffic_change == false ]] || ! traffic_enabled "$candidate" || traffic_collect; }; }; }; then
         engine_remove_journal "$JOURNAL" || die '无法清理配置事务'
         printf '配置已提交；备份：%s\n' "$backup_id"
     else
@@ -1441,6 +1925,7 @@ apply_core_update() {
     validate_config "$CONFIG" || return
     if [[ $active == true ]]; then
         service restart && service_healthy || return
+        if traffic_enabled "$STATE"; then traffic_snapshot >/dev/null || return 1; fi
     fi
 }
 
@@ -1478,6 +1963,7 @@ update_core() {
         die '无法生成内核更新日志'
     atomic_copy "$WORK/update.json" "$UPDATE_JOURNAL" 0600 || die '无法写入内核更新日志'
 
+    traffic_before_stop
     if ! apply_core_update "$active" "${members[@]}"; then
         recover_transactions || die '更新失败，事务保留，请执行 config recover'
         die '更新失败；已恢复旧文件'
@@ -1494,6 +1980,10 @@ uninstall_core() {
     require_managed
     recover_transactions || die '无法恢复中断事务'
     backup=$(create_backup "$STATE") || die '无法备份现有配置'
+    traffic_before_stop
+    if traffic_enabled "$STATE" || traffic_owned "${UNIT%/*}/$TRAFFIC_TIMER"; then
+        traffic_units off || die '无法停用统计任务'
+    fi
     if certificate_owned_unit "${UNIT%/*}/$CERT_RENEW_TIMER"; then
         systemctl disable --now "$CERT_RENEW_TIMER" || die '无法停用证书续期定时器'
     fi
@@ -1709,6 +2199,10 @@ node_add() {
     node_configure add legacy "$@"
 }
 
+initial_configuration() {
+    engine_json_equal <(jq 'del(.members,.bindings,.traffic,.account_ids,.billing_day)' "$STATE") <(initial_state)
+}
+
 initialize_role() {
     local role=${1:-}
     case "$role" in
@@ -1716,8 +2210,7 @@ initialize_role() {
         *) show_help init; usage_error '请选择初始化模式 standalone、relay 或 exit' ;;
     esac
     shift
-    initial_state > "$WORK/initial-state.json"
-    engine_json_equal "$STATE" "$WORK/initial-state.json" ||
+    initial_configuration ||
         die '初始化模板仅适用于初始配置；请用节点、出站和路由命令管理已有配置'
     node_configure "$role" legacy "$@"
 }
@@ -3166,7 +3659,7 @@ node_edit() {
     change_state node_mutate '
         (.config.inbounds | tag_index($tag)) as $index
         | if $inbound[0] != null then
-            .config.inbounds[$index] = ($inbound[0] | .tag = $tag) | del(.disabled_users[$tag])
+            .config.inbounds[$index] = ($inbound[0] | .tag = $tag) | del(.disabled_users[$tag], .bindings[$tag], .account_ids[$tag])
           else . end
         | if $host != "" then .advertise[$tag] = $host else . end
     ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host"
@@ -3373,14 +3866,136 @@ node_url() {
     fi
 }
 
+# Generate one private account object per node, shared by individual and batch adds.
+new_account() {
+    local state=$1 tag=$2 user=$3 protocol method
+    protocol=$(node_jq 'node($tag).protocol' -r --arg tag "$tag" "$state") || return 1
+    method=$(node_jq '
+        node($tag) | user_field as $field
+        | if .protocol == "shadowsocks" and any(.settings[$field][]; .address != null)
+          then error("Shadowsocks 中继配置仅支持 JSON 编辑") else .settings.method // "" end
+    ' -r --arg tag "$tag" "$state") || return 1
+    node_generate_credential "$protocol" "$WORK/credential" "$method" || return 1
+    node_jq '
+        node($tag) | user_field as $field
+        | if (.settings[$field] | user_index($user)) != null then error("用户已存在：" + $tag + "/" + $user) else . end
+        | member_portion(.protocol; $user; ($credential | rtrimstr("\n"));
+            (.protocol == "vless" and any(.settings[$field][]; .flow == "xtls-rprx-vision")))
+    ' --arg tag "$tag" --arg user "$user" --rawfile credential "$WORK/credential" "$state"
+}
+
+member_provision() {
+    local state=$1 name=$2 tag user
+    shift 2
+    cp -- "$state" "$WORK/batch" || return 1
+    for tag; do
+        require_tag "$tag"
+        user=$(node_jq "$ACCOUNT_FILTERS"'
+          . as $s | node($tag)
+          | if client_entry($s) | not then error("请选择客户端入站：" + $tag) else . end
+          | if any($s.bindings[$tag][]?; . == $name) then error("该成员已有节点账号：" + $tag)
+            elif login_protocol then
+              [$s | account_rows | select(.login) | .user] as $taken
+              | first(range(1; ($taken|length)+3) as $i
+                  | (if $i == 1 then "" else "-" + ($i|tostring) end) as $suffix
+                  | ($name[:64-($suffix|length)] + $suffix) as $new
+                  | select(($taken|index($new)) == null) | $new)
+            else $name end
+        ' -r --arg tag "$tag" --arg name "$name" "$WORK/batch") || return 1
+        new_account "$WORK/batch" "$tag" "$user" > "$WORK/new-account" || return 1
+        node_jq '
+          (.config.inbounds | tag_index($tag)) as $idx
+          | (node($tag) | user_field) as $field
+          | .config.inbounds[$idx].settings[$field] += $account
+          | .bindings[$tag][$user] = $name
+        ' --arg tag "$tag" --arg name "$name" --arg user "$user" --slurpfile account "$WORK/new-account" \
+          "$WORK/batch" > "$WORK/batch-next" && mv -- "$WORK/batch-next" "$WORK/batch" || return 1
+    done
+    cat -- "$WORK/batch"
+}
+
+member_command() {
+    local op=${1-} name=${2-} tag= user= note= identifier=
+    case "$op/$#" in
+        list/1|show/2)
+            if [[ $op == show ]]; then require_tag "$name"; fi
+            node_jq "$ACCOUNT_FILTERS"'
+              . as $s
+              | if $name != "" and .members[$name] == null then error("成员不存在") else . end
+              | [(.members // {} | to_entries[]) as $m | select($name == "" or $name == $m.key)
+                 | {name:$m.key,remark:$m.value.remark,accounts:[$s | account_rows
+                    | select($s.bindings[.tag][.user] == $m.key) | {tag,user,enabled}]}]
+            ' --arg name "$name" "$STATE"
+            return ;;
+        add/2|add/4)
+            if (( $# == 4 )); then [[ $3 == --remark ]] || usage_error '请使用 --remark 备注'; note=$4; fi
+            identifier=$(uuid) ;;
+        remark/3) note=$3 ;;
+        delete/2|enable/2|disable/2) ;;
+        bind/4|unbind/4) tag=$3; user=$4; require_tag "$tag"; [[ -n $user ]] || usage_error '缺少用户名' ;;
+        provision/*)
+            (( $# >= 3 )) || usage_error '用法：member provision NAME TAG [TAG ...]'
+            require_tag "$name"
+            jq -e --arg name "$name" '.members[$name] != null' "$STATE" >/dev/null || die '成员不存在'
+            [[ -z $(printf '%s\n' "${@:3}" | sort | uniq -d) ]] || die '节点重复'
+            change_state member_provision "$name" "${@:3}" || return 1
+            member_command show "$name"
+            return ;;
+        *) show_help member; usage_error '成员操作或参数无效' ;;
+    esac
+    require_tag "$name"
+    [[ ! $note =~ [[:cntrl:]] ]] || die '备注不能包含控制字符'
+    change_state node_mutate "$ACCOUNT_FILTERS"'
+      . as $s
+      | [account_rows | select($s.bindings[.tag][.user] == $name)] as $owned
+      | if $op == "add" then
+          if .members[$name] != null then error("成员已存在") else .members[$name] = {id:$id,remark:$note} end
+        elif .members[$name] == null then error("成员不存在")
+        elif $op == "remark" then .members[$name].remark = $note
+        elif $op == "delete" then
+          if ($owned|length) > 0 then error("请先解除该成员的全部关联") else del(.members[$name]) end
+        elif $op == "bind" or $op == "unbind" then
+          if (any(account_rows; .entry and .tag == $tag and .user == $user) | not)
+             then error("客户端账号不存在")
+          elif $op == "unbind" then
+            if .bindings[$tag][$user] != $name then error("此账号未关联该成员") else del(.bindings[$tag][$user]) end
+          elif .bindings[$tag][$user] != null then error("账号已关联，请先解绑")
+          else .bindings[$tag][$user] = $name end
+        else
+          if ($owned|length) == 0 then error("成员没有关联账号") else . end
+          | reduce $owned[] as $a (.;
+              .disabled_users[$a.tag] = (((.disabled_users[$a.tag] // []) - [$a.user]) +
+                (if $op == "disable" then [$a.user] else [] end)))
+          | . as $after
+          | [$owned[].tag as $t | select(($after.disabled_nodes|index($t)) == null)
+             | select(any($after | account_rows; .tag == $t and .enabled) | not) | $t] | unique
+          | if length > 0 then error("整批取消，以下节点将没有可用账号：" + join(", ")) else $after end
+        end
+    ' --arg name "$name" --arg op "$op" --arg note "$note" --arg id "$identifier" --arg tag "$tag" --arg user "$user"
+}
+
+user_directory() {
+    node_jq "$ACCOUNT_FILTERS"'
+        . as $s | INDEX(.config.inbounds[]; .tag) as $nodes
+        | [account_rows | select(.user != "" and (.user | index("\u0000")) == null)
+           | {tag,user,protocol:$nodes[.tag].protocol,enabled,node_enabled,account_enabled}] as $accounts
+        | [((.members // {} | to_entries[]) as $m
+            | {user:$m.key,member:$m.key,remark:$m.value.remark,
+               accounts:[$accounts[] | select($s.bindings[.tag][.user] == $m.key)]}),
+           ($accounts[] | select($s.bindings[.tag][.user] == null)
+            | {user,member:null,remark:"",accounts:[.]})]
+    ' "$STATE"
+}
+
 node_user() {
-    local operation=${1-} node_tag protocol member method=
-    (($# >= 2)) || die '用法：user add|list|delete|enable|disable TAG [USER]'
+    local operation=${1-} node_tag member
+    if [[ $operation == list && $# == 1 ]]; then user_directory; return; fi
+    (($# >= 2)) || die '用法：user list [TAG] 或 user {add|delete|enable|disable} TAG USER'
     shift
     node_tag=$1
     require_tag "$node_tag"
     if [[ $operation == list ]]; then
-        [[ $# == 1 ]] || die '用法：user list TAG'
+        [[ $# == 1 ]] || die '用法：user list [TAG]'
         node_jq '
             (.disabled_users[$tag] // []) as $disabled
             | node($tag) | user_field as $field
@@ -3394,18 +4009,9 @@ node_user() {
     case $operation in
         add)
             require_tag "$member"
-            protocol=$(node_jq 'node($tag) | .protocol' -r --arg tag "$node_tag" "$STATE")
-            if [[ $protocol == shadowsocks ]]; then
-                method=$(node_jq '
-                    node($tag) | . as $node | user_field as $field
-                    | if any(.settings[$field][]; .address != null) then
-                        error("Shadowsocks 中继配置仅支持 JSON 编辑")
-                      else .settings.method // "" end
-                ' -r --arg tag "$node_tag" "$STATE")
-            fi
-            node_generate_credential "$protocol" "$WORK/credential" "$method"
+            new_account "$STATE" "$node_tag" "$member" > "$WORK/new-account" || return 1
             ;;
-        delete|enable|disable) : > "$WORK/credential" ;;
+        delete|enable|disable) : > "$WORK/new-account" ;;
         *) die '无效用户操作' ;;
     esac
     change_state node_mutate '
@@ -3417,9 +4023,7 @@ node_user() {
         | .disabled_users[$tag] //= []
         | if $operation == "add" then
             if $user_index != null then error("用户已存在") else . end
-            | ($node.protocol == "vless" and any($users[]; .flow == "xtls-rprx-vision")) as $vision
-            | .config.inbounds[$index].settings[$field] += [
-                member_portion($node.protocol; $member; ($credential | rtrimstr("\n")); $vision)]
+            | .config.inbounds[$index].settings[$field] += $account
           elif $user_index == null then error("用户不存在")
           elif $operation == "delete" then
             del(.config.inbounds[$index].settings[$field][$user_index])
@@ -3428,7 +4032,7 @@ node_user() {
           elif (.disabled_users[$tag] | index($member)) == null then .disabled_users[$tag] += [$member]
           else . end
     ' --arg tag "$node_tag" --arg member "$member" --arg operation "$operation" \
-        --rawfile credential "$WORK/credential"
+        --slurpfile account "$WORK/new-account"
 }
 
 node_outbound() {
@@ -3619,6 +4223,8 @@ node_command() {
         delete|enable|disable) node_toggle_or_delete "$action" "$@" ;;
         url|qr) node_url "$action" "$@" ;;
         user) node_user "$@" ;;
+        member) member_command "$@" ;;
+        traffic) traffic_command "$@" ;;
         outbound) node_outbound "$@" ;;
         route) node_route "$@" ;;
         dns|config) node_config "$action" "$@" ;;
@@ -3636,7 +4242,7 @@ show_help() {
 
   内核部署     install update uninstall
   角色与向导   init wizard
-  节点与用户   add list info edit delete enable disable user url qr
+  节点与用户   add list info edit delete enable disable user url qr member traffic
   配置与网络   outbound route dns config cert firewall wireguard ipv6
   服务与日志   start stop restart status test log
   备份与恢复   backup backups restore rollback
@@ -3753,8 +4359,30 @@ HELP
             ;;
         qr) printf '用法：bash xrayctl.sh qr TAG USER\n' ;;
         user)
-            printf '%s\n' '用法：bash xrayctl.sh user list TAG' \
-                '用法：bash xrayctl.sh user {add|delete|enable|disable} TAG USER'
+            printf '%s\n' '用法：bash xrayctl.sh user list [TAG]' \
+                '用法：bash xrayctl.sh user {add|delete|enable|disable} TAG USER' \
+                '省略 TAG 时按成员列出关联账号，未关联的同名账号各自列出。指定 TAG 时仅列出该节点的账号。'
+            ;;
+        member)
+            cat <<'HELP'
+用法：bash xrayctl.sh member list
+      member add NAME [--remark 备注] | member remark NAME 备注
+      member {show|delete|enable|disable} NAME
+      member {bind|unbind} NAME TAG USER
+      member provision NAME TAG [TAG ...]
+成员名采用节点名规则。批量启停作用于所有关联账号，删除成员前先解绑。
+HELP
+            ;;
+        traffic)
+            cat <<'HELP'
+用法：bash xrayctl.sh traffic {enable|disable|status|collect|speed|history|gaps}
+      traffic billing-day [1-31]
+      traffic {month|members|nodes|accounts} [YYYY-MM]
+      traffic {member NAME|node TAG} [YYYY-MM]
+按服务器本地时间每小时保存。默认每月 1 日零点结算，遇短月取月末。
+billing-day 不加参数查看月结日，修改后在下一结算日切换账期。
+YYYY-MM 按账期起始月份查询，省略时查看当前账期。speed 每两秒刷新，按 q 退出。
+HELP
             ;;
         outbound)
             printf '%s\n' '用法：bash xrayctl.sh outbound {add|edit} TAG {--json FILE|--type direct|--type block}' \
@@ -4030,19 +4658,22 @@ JQ
 
 menu_read_new_tag() {
     local -n new_tag_value=$1
-    local prompt=$2 collection=$3 suggested=$4 parent_tag=${5:-} entered
+    local prompt=$2 collection=$3 suggested=$4 entered
     if [[ -e $STATE || -L $STATE ]]; then
-        suggested=$(node_jq "$MENU_PICK_FILTER"'
-            if $collection == "users" then node($tag) | user_field as $field | .settings[$field] | map(user_name)
+        suggested=$(node_jq "$MENU_PICK_FILTER$ACCOUNT_FILTERS"'
+            if $collection == "members" then (.members // {} | keys)
+            elif $collection == "users" then [account_rows | .user] + (.members // {} | keys)
             else .config[$collection] | map(.tag) end
             | menu_next_tag($base)
-        ' -r --arg tag "$parent_tag" --arg collection "$collection" --arg base "$suggested" "$STATE") || return 1
+        ' -r --arg collection "$collection" --arg base "$suggested" "$STATE") || return 1
     fi
-    menu_read "$prompt [$suggested]：" entered || return 1
-    [[ $entered != 0 ]] || return 2
-    entered=${entered:-$suggested}
-    (require_tag "$entered") || return 1
-    new_tag_value=$entered
+    while menu_read "$prompt [$suggested]：" entered; do
+        [[ $entered != 0 ]] || return 2
+        entered=${entered:-$suggested}
+        if (require_tag "$entered"); then new_tag_value=$entered; return 0; fi
+        [[ $collection == users ]] || return 1
+    done
+    return 1
 }
 
 # Compact picker rows keep both ends of long names and descriptions visible.
@@ -4738,7 +5369,7 @@ menu_show_page() {
 
 # Entries specify the label, action, optional prompt, confirmation, and description.
 menu_page() {
-    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer nodes notice= guide= step=no
+    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer notice= guide= step=no
     local parent_path=${menu_path:-}
     local menu_path=${parent_path:+$parent_path / }$title
     shift 2
@@ -4779,17 +5410,6 @@ menu_page() {
                     if [[ $step == yes ]]; then return 0; fi
                     continue
                 fi
-                if [[ $action == 'user list' ]]; then
-                    case $(management_state) in
-                        fresh) menu_empty_list 用户 fresh || return 1; continue ;;
-                        managed)
-                            if nodes=$("$BASH" "$SCRIPT_PATH" list 2>/dev/null) && [[ $nodes == '[]' ]]; then
-                                menu_empty_list 用户 managed || return 1
-                                continue
-                            fi
-                            ;;
-                    esac
-                fi
                 arguments=
                 if [[ -n $prompt || $confirm == yes ]]; then menu_screen "$label"; fi
                 if [[ -n $prompt ]]; then
@@ -4819,7 +5439,7 @@ menu_diagnostics() {
 }
 
 menu_node_rows() {
-    local offset=$1 limit=$2 scope=$3
+    local offset=$1 limit=$2 scope=$3 login=${4:-}
     if [[ ! -e $STATE && ! -L $STATE ]]; then return 0; fi
     node_jq "$MENU_PICK_FILTER"'
         .disabled_nodes as $disabled
@@ -4830,51 +5450,105 @@ menu_node_rows() {
                         (.tag as $tag | ($disabled | index($tag)) == null) and
                         (.protocol | IN("vless", "vmess", "trojan", "shadowsocks", "socks", "http"))
                      else true end)
-            | select($scope == "all" or (try (user_field | true) catch false)))
+            | select($scope == "all" or (try (user_field | true) catch false))
+            | select($scope != "add-user" or (user_field as $field | (.settings[$field] | user_index($login)) == null)))
         | .tag as $tag
         | [$tag, "\($tag) · \(.protocol // "未知")",
            "\(.listen // "0.0.0.0"):\(.port // "—") · \(if ($disabled | index($tag)) == null then "启用" else "禁用" end)"]
         | map(gsub("[[:cntrl:]]"; "?")) | @tsv
-    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg scope "$scope" "$STATE"
+    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg scope "$scope" --arg login "$login" "$STATE"
 }
 
-menu_user_rows() {
-    local offset=$1 limit=$2 tag=$3 operation=$4
+menu_link_user_rows() {
+    local offset=$1 limit=$2 tag=$3
     node_jq "$MENU_PICK_FILTER"'
         (.disabled_users[$tag] // []) as $disabled
         | node($tag) | user_field as $field
         | menu_rows($offset; $limit;
             .settings[$field][] | user_name | strings | select(length > 0 and index("\u0000") == null)
-            | . as $member | (($disabled | index($member)) == null) as $enabled
-            | select(if $operation == "enable" then ($enabled | not)
-                     elif ($operation | IN("disable", "url", "qr")) then $enabled else true end)
-            | [($member | @base64), ($member | gsub("[[:cntrl:]]"; "?")), (if $enabled then "启用" else "禁用" end)])
+            | . as $member | select(($disabled | index($member)) == null)
+            | [($member | @base64), ($member | gsub("[[:cntrl:]]"; "?")), "启用"])
         | @tsv
-    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg tag "$tag" --arg operation "$operation" "$STATE"
+    ' -r --argjson offset "$offset" --argjson limit "$limit" --arg tag "$tag" "$STATE"
 }
 
-menu_pick_user() {
+menu_pick_link_user() {
     local -n picked_user=$1
-    local tag=$2 operation=$3 identity
-    menu_pick_page identity "选择用户 · $tag" --empty '此节点没有可用的用户。' menu_user_rows "$tag" "$operation" || return $?
+    local tag=$2 identity
+    menu_pick_page identity "选择用户 · $tag" --empty '此节点没有可用的用户。' menu_link_user_rows "$tag" || return $?
     picked_user=$(jq -nrj --arg value "$identity" '$value | @base64d' && printf '.') || return 1
     picked_user=${picked_user%.}
 }
 
-menu_user_action() {
-    local operation=$1 tag=${2:-} encoded=${3:-} member display status
-    if [[ -z $tag ]]; then
-        if menu_pick_page tag '选择节点' menu_node_rows users; then :; else [[ $? == 2 ]]; return; fi
-    fi
-    if [[ $operation == add ]]; then
-        menu_screen "添加用户 · $tag"
-        if menu_read_new_tag member '新用户名' users default "$tag"; then :; else [[ $? == 2 ]]; return; fi
+# Keep both pickers on the same snapshot. Repeated unbound logins are separate
+# identities, even when several nodes use the suggested name "default".
+menu_directory_rows() {
+    jq -r "$MENU_PICK_FILTER"'
+        def accounts:
+            .accounts[] | select(if $operation == "enable" then (.account_enabled | not)
+                                 elif $operation == "disable" then .account_enabled else true end);
+        def status: (if .account_enabled then "启用" else "禁用" end)
+                    + (if .node_enabled then "" else "（节点已禁用）" end);
+        if $person == null then
+            to_entries
+            | ([.[] | select(.value.member == null)] | group_by(.value.user)
+               | map(select(length > 1) | to_entries[]
+                     | {key:(.value.key|tostring),value:(" #" + ((.key + 1)|tostring))})
+               | from_entries) as $suffix
+            | menu_rows($offset;$limit; .[] | (.key|tostring) as $i | .value
+                | [accounts] as $available
+                | select($operation == "list" or ($available|length) > 0)
+                | [$i, .user + ($suffix[$i] // "") + (if .remark == "" then "" else " · " + .remark end),
+                   if .member == null then "未关联 · " + ($available[0]|status)
+                   else ($available|map(.tag)|unique|length|tostring) + " 个节点" end])
+        else
+            menu_rows($offset;$limit; .[$person] | accounts |
+                [.tag + " " + (.user|@base64), .tag + " · " + .protocol, .user + " · " + status])
+        end
+        | map(gsub("[[:cntrl:]]"; "?")) | @tsv
+    ' --argjson offset "$1" --argjson limit "$2" --arg operation "$3" --argjson person "${5:-null}" <<< "$4"
+}
+
+menu_user_directory() {
+    local operation=$1 heading empty directory person account display action=
+    case $operation in
+        list)    heading='列出用户'; empty='还没有用户。' ;;
+        enable)  action='启用'; empty='没有已禁用的账号。' ;;
+        disable) action='禁用'; empty='没有已启用的账号。' ;;
+        delete)  action='删除'; empty='没有可删除的账号。' ;;
+    esac
+    if [[ -n $action ]]; then heading="选择要${action}的用户"; fi
+    if [[ $(management_state) == fresh ]]; then menu_empty_list 用户 fresh; return; fi
+    directory=$("$BASH" "$SCRIPT_PATH" user list) || return 1
+    while :; do
+        if menu_pick_page person "$heading" --empty "$empty" menu_directory_rows "$operation" "$directory"; then :
+        else [[ $? == 2 ]]; return; fi
+        display=$(jq -r --argjson i "$person" '.[$i].user | gsub("[[:cntrl:]]"; "?")' <<< "$directory") || return 1
+        if menu_pick_page account "用户节点 · $display${action:+ · 选择要${action}的账号}" --empty '此成员尚未关联账号。' \
+            menu_directory_rows "$operation" "$directory" "$person"; then
+            menu_user_action "$operation" "${account%% *}" "${account#* }"
+            return
+        else
+            [[ $? == 2 ]] || return 1
+        fi
+    done
+}
+
+menu_add_user() {
+    local member tag
+    menu_screen '添加用户'
+    menu_text '回车使用建议名，输入 0 返回。新账号不会自动关联到同名成员。' 0 ''
+    if menu_read_new_tag member '新用户名' users default; then :; else [[ $? == 2 ]]; return; fi
+    if menu_pick_page tag "为 $member 选择节点" --empty '没有可添加此用户的节点，已隐藏同名账号所在的节点。' \
+        menu_node_rows add-user "$member"; then
         menu_execute '添加用户' user add "$tag" "$member"
-        return
+    else
+        [[ $? == 2 ]]
     fi
-    if [[ -z $encoded ]]; then
-        if menu_pick_page encoded "选择用户 · $tag" menu_user_rows "$tag" "$operation"; then :; else [[ $? == 2 ]]; return; fi
-    fi
+}
+
+menu_user_action() {
+    local operation=$1 tag=$2 encoded=$3 member display status
     member=$(jq -nrj --arg value "$encoded" '$value | @base64d' && printf '.') || return 1
     member=${member%.}
     display=$(jq -nr --arg value "$member" '$value | gsub("[[:cntrl:]]"; "?")') || return 1
@@ -4886,12 +5560,13 @@ menu_user_action() {
                     if ($disabled | index($member)) == null then "启用" else "禁用" end
                   else error("用户不存在") end
             ' -r --arg tag "$tag" --arg member "$member" "$STATE") || return 1
-            menu_page "用户 · $tag / $display" '返回' --step --guide "状态：$status" \
+            menu_page "用户 · $display / $tag" '返回' --step --guide "状态：$status" \
                 "启用用户|menu_user_action enable $tag $encoded" \
                 "禁用用户|menu_user_action disable $tag $encoded" \
-                "删除用户|menu_user_action delete $tag $encoded" || [[ $? == 2 ]]
+                "删除用户|menu_user_action delete $tag $encoded" \
+                "查看节点|menu_node_action info $tag" || [[ $? == 2 ]]
             ;;
-        delete) menu_wizard_change "删除节点 $tag 的用户 $display。" user delete "$tag" "$member" ;;
+        delete) menu_wizard_change "删除用户 $display 在节点 $tag 上的账号。" user delete "$tag" "$member" ;;
         *) menu_execute '用户配置结果' user "$operation" "$tag" "$member" ;;
     esac
 }
@@ -4921,7 +5596,7 @@ menu_node_action() {
             ;;
         delete) menu_wizard_change "删除节点 $tag。" delete "$tag" ;;
         url|qr)
-            if menu_pick_user member "$tag" url; then :; else [[ $? == 2 ]]; return; fi
+            if menu_pick_link_user member "$tag"; then :; else [[ $? == 2 ]]; return; fi
             if [[ $operation == qr ]]; then
                 menu_execute '生成二维码' qr -- "$tag" "$member"
                 return
@@ -4985,13 +5660,153 @@ menu_nodes() {
         '生成二维码|menu_node_action qr'
 }
 
+menu_member_rows() {
+    jq -r "$MENU_PICK_FILTER$ACCOUNT_FILTERS"'
+      . as $s
+      | menu_rows($offset;$limit;
+          if $mode == "members" then
+            (.members // {} | to_entries[]) as $m
+            | [$m.key, $m.key + " · " + $m.value.remark,
+               (([$s | account_rows | select($s.bindings[.tag][.user] == $m.key)] | length | tostring) + " 个账号")]
+          elif $mode == "provision" then
+            .config.inbounds[] | select(client_entry($s) and (.tag as $t | ($chosen|index($t)) == null
+                and (any($s.bindings[$t][]?; . == $name) | not)))
+            | [.tag,.tag,.protocol]
+          else
+            account_rows | select(.entry)
+            | select(if $mode == "bind" then $s.bindings[.tag][.user] == null
+                     else $s.bindings[.tag][.user] == $name end)
+            | [([.tag,.user]|@base64),.user + " / " + .tag, (if .enabled then "启用" else "禁用" end)]
+          end)
+      | map(gsub("[[:cntrl:]]";"?")) | @tsv
+    ' --argjson offset "$1" --argjson limit "$2" --arg mode "$3" --arg name "${4-}" \
+      --argjson chosen "${5:-[]}" "$STATE"
+}
+
+menu_member_provision() {
+    local person=$1 selected result chosen='[]'
+    local -a tags=() footer=()
+    while :; do
+        if menu_pick_page selected "为 $person 创建账号 · 已选 ${#tags[@]} 个节点" "${footer[@]}" \
+           --empty '没有其他客户端节点。' menu_member_rows provision "$person" "$chosen"; then
+            tags+=("$selected")
+            chosen=$(jq -nc --args '$ARGS.positional' "${tags[@]}") || return 1
+            footer=(--create '完成选择')
+        else
+            result=$?
+            if [[ $result == 3 ]]; then break; fi
+            [[ $result == 2 ]]; return
+        fi
+    done
+    menu_wizard_change "为 $person 在 ${tags[*]} 创建独立账号。Xray 可能短暂重启。" member provision "$person" "${tags[@]}"
+}
+
+menu_member_action() {
+    local op=$1 person=${2-} note selected tag login result
+    case $op in
+        add)
+            if menu_read_new_tag person '成员名' members member; then :; else [[ $? == 2 ]]; return; fi
+            IFS= menu_read '成员备注（可留空）：' note || return 1
+            menu_execute '添加成员' member add "$person" --remark "$note" ;;
+        remark)
+            IFS= menu_read '新备注（留空清除，0 返回）：' note || return 1
+            if [[ $note != 0 ]]; then menu_execute '修改备注' member remark "$person" "$note"; fi ;;
+        pick)
+            if menu_pick_page person '成员管理' --create '添加成员' --empty '还没有成员，按 a 创建。' menu_member_rows members; then
+                menu_page "成员 · $person" '返回' --step \
+                    "批量添加节点账号|menu_member_provision $person" \
+                    "关联已有账号|menu_member_action bind $person" \
+                    "解除账号关联|menu_member_action unbind $person" \
+                    "查看账号、链接和二维码|menu_member_action links $person" \
+                    "启用全部账号|member enable $person||yes" \
+                    "禁用全部账号|member disable $person||yes" \
+                    "查看成员流量|menu_member_action report $person" \
+                    "修改备注|menu_member_action remark $person" \
+                    "删除空成员|member delete $person||yes" || [[ $? == 2 ]]
+            else
+                result=$?
+                if [[ $result == 3 ]]; then menu_member_action add; else [[ $result == 2 ]]; fi
+            fi ;;
+        report)
+            menu_read '账期起始月份 YYYY-MM（回车查看本期，0 返回）：' selected || return 1
+            if [[ $selected != 0 ]]; then menu_execute '成员流量' traffic member "$person" "$selected"; fi ;;
+        links|bind|unbind)
+            if menu_pick_page selected "选择账号 · $person" --empty '没有可选账号。' menu_member_rows "$op" "$person"; then :
+            else [[ $? == 2 ]]; return; fi
+            tag=$(jq -nr --arg data "$selected" '$data|@base64d|fromjson|.[0]') || return 1
+            login=$(jq -nr --arg data "$selected" '$data|@base64d|fromjson|.[1]') || return 1
+            if [[ $op == links ]]; then
+                menu_page "账号 · ${login//[[:cntrl:]]/?} / $tag" '返回' --step \
+                    "分享链接|menu_member_link url $selected" "生成二维码|menu_member_link qr $selected" || [[ $? == 2 ]]
+            else
+                menu_execute '成员关联' member "$op" "$person" "$tag" "$login"
+            fi ;;
+    esac
+}
+
+menu_member_link() {
+    local tag login
+    tag=$(jq -nr --arg data "$2" '$data|@base64d|fromjson|.[0]') || return 1
+    login=$(jq -nr --arg data "$2" '$data|@base64d|fromjson|.[1]') || return 1
+    menu_execute '连接信息' "$1" -- "$tag" "$login"
+}
+
+menu_traffic() {
+    menu_page '流量统计' '返回' \
+        '本期成员流量|traffic members' \
+        '本期节点流量|traffic nodes' \
+        '本期账号明细|traffic accounts' \
+        '历史账期|traffic history' \
+        '跨账期未分摊和统计缺口|traffic gaps' \
+        '立即刷新|traffic month' \
+        '指定账期明细|traffic month|账期起始月份 YYYY-MM'
+}
+
+menu_traffic_billing_day() {
+    local day current
+    current=$(traffic_billing_day) || return 1
+    menu_screen '设置每月结算日'
+    menu_text "当前每月 $current 日零点结算。短月份按当月最后一天结算。" 0 ''
+    while menu_read '新结算日（1–31，留空或 0 返回）：' day; do
+        [[ -n $day && $day != 0 ]] || return 0
+        if [[ $day =~ ^(0?[1-9]|[12][0-9]|3[01])$ ]]; then
+            menu_wizard_change "改为每月 $((10#$day)) 日零点结算。当前用量保留至下一个结算日，历史账期不变。" \
+                traffic billing-day "$day"
+            return
+        fi
+        print_error '请输入 1–31 的整数。'
+    done
+    return 1
+}
+
+menu_traffic_settings() {
+    menu_page '统计设置' '返回' --guide '每小时整点自动采集。开启或关闭时 Xray 可能短暂重启。' \
+        '查看采集状态|traffic status' \
+        '开启统计或修复定时任务|traffic enable||yes' \
+        '关闭统计，保留历史|traffic disable||yes' \
+        '设置每月结算日|menu_traffic_billing_day'
+}
+
+menu_traffic_speed() {
+    local answer
+    menu_screen '实时速率 · 每两秒刷新，按 q 返回'
+    if ! "$BASH" "$SCRIPT_PATH" traffic speed; then
+        if [[ -n ${menu_output:-} ]]; then menu_read '按 Enter 返回菜单：' answer || return 1; fi
+    fi
+    return 0
+}
+
 menu_users() {
-    menu_page '用户' '返回' \
-        '列出用户|menu_user_action list' \
-        '添加用户|menu_user_action add' \
-        '启用用户|menu_user_action enable' \
-        '禁用用户|menu_user_action disable' \
-        '删除用户|menu_user_action delete'
+    menu_page '用户与流量管理' '返回' \
+        '列出用户|menu_user_directory list' \
+        '添加用户|menu_add_user' \
+        '启用用户|menu_user_directory enable' \
+        '禁用用户|menu_user_directory disable' \
+        '删除用户|menu_user_directory delete' \
+        '成员管理|menu_member_action pick' \
+        '流量统计|menu_traffic' \
+        '实时速率|menu_traffic_speed' \
+        '统计设置|menu_traffic_settings'
 }
 
 menu_outbound_rows() {
@@ -5477,6 +6292,9 @@ deployment_prepare_certificate() {
 
 menu_deployed_connection() {
     local name=$1 protocol=$2 host=$3 role=$4 link
+    if [[ $role != exit ]]; then
+        printf '主菜单 4 → 6 管理成员，4 → 9 可开启每小时流量统计。\n'
+    fi
     if link=$("$BASH" "$SCRIPT_PATH" url "$name" default); then
         if [[ $role == exit ]]; then
             printf '落地机连接链接。在线路机选 9 → 2，按提示粘贴。\n'
@@ -5764,7 +6582,7 @@ menu_deploy_role() (
     if [[ $cert_mode != none ]]; then
         deployment_prepare_certificate "$cert_mode" "$domain" "$email" "$cert_chain" "$cert_key" || return 1
     fi
-    if [[ $deferred_relay == no ]] && engine_json_equal "$STATE" <(initial_state); then
+    if [[ $deferred_relay == no ]] && initial_configuration; then
         args=(init "$role" "$name")
         if ! service_active; then "$BASH" "$SCRIPT_PATH" start || return 1; fi
     else
@@ -6154,7 +6972,7 @@ wizard_host_status() (
                 state=invalid
                 config=invalid
             else
-                if [[ $state == managed ]] && engine_json_equal "$STATE" <(initial_state) 2>/dev/null; then state=initial; fi
+                if [[ $state == managed ]] && initial_configuration 2>/dev/null; then state=initial; fi
                 if [[ -L $CONFIG || ( -e $CONFIG && ! -f $CONFIG ) ]]; then
                     config=invalid
                 elif [[ -f $CONFIG ]]; then
@@ -6418,7 +7236,11 @@ wizard_probe_fingerprint() {
     service_active || return 1
     invocation=$(service show --property=InvocationID --value 2>/dev/null) || return 1
     [[ $invocation =~ ^[0-9a-fA-F]{32}$ && $invocation != 00000000000000000000000000000000 ]] || return 1
-    hash=$(sha256sum < "$STATE") || return 1
+    if jq -e 'has("members") or has("billing_day")' "$STATE" >/dev/null; then
+        hash=$(jq 'del(.members,.bindings,.billing_day)' "$STATE" | sha256sum) || return 1
+    else
+        hash=$(sha256sum < "$STATE") || return 1
+    fi
     printf '%s %s\n' "${hash%% *}" "$invocation"
 }
 
@@ -6724,7 +7546,7 @@ menu_wizard_exit_link() {
             node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
             [[ -n $(jq -r .host <<< "$node") ]] || return 0
         fi
-        if menu_pick_user user "$tag" url; then :; else [[ $? == 2 ]]; return; fi
+        if menu_pick_link_user user "$tag"; then :; else [[ $? == 2 ]]; return; fi
         menu_execute '落地机连接链接' url -- "$tag" "$user"
     fi
 }
@@ -7300,7 +8122,7 @@ interactive_menu() {
         'WireGuard 管理|menu_wireguard' \
         '节点|menu_nodes' \
         '出站与落地机|menu_outbounds' \
-        '用户|menu_users' \
+        '用户与流量管理|menu_users' \
         '配置与网络|menu_network' \
         '服务与日志|menu_service' \
         '内核安装、更新与备份|menu_maintenance' \
@@ -7421,7 +8243,7 @@ main() {
             esac
             ;;
         install|update|uninstall|init|backup|backups|restore|rollback|start|stop|restart|status|test|log|core|\
-        list|add|info|edit|delete|disable|enable|url|qr|user|outbound|route|dns|config|cert) ;;
+        list|add|info|edit|delete|disable|enable|url|qr|user|member|traffic|outbound|route|dns|config|cert) ;;
         *) usage_error "未知命令 $action" ;;
     esac
 
@@ -7466,6 +8288,7 @@ main() {
         start|stop|restart)
             require_no_arguments "$action" "$@"
             recover_transactions
+            if [[ $action != start ]]; then traffic_before_stop; fi
             service "$action"
             if [[ $action != stop ]]; then service_healthy || die '服务未保持 active'; fi
             ;;
