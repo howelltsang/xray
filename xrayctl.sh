@@ -682,7 +682,7 @@ ipv6_command() {
     ipv6_show
     if [[ $desired == 1 && -f $STATE ]] && command -v jq >/dev/null &&
        jq -e 'any(.config.inbounds[]?; .protocol == "wireguard")' "$STATE" >/dev/null; then
-        printf '%s\n' '请在各线路机的 9 → 2 → 连接与路由中，将对应的 WireGuard 出站改为仅 IPv4。无需重新配对。'
+        printf '%s\n' '旧双栈线路可在 9 → 2 → 连接与路由中将 WireGuard 出站改为仅 IPv4。若原落地地址是 IPv6，请改用 IPv4 链接并重新登记回传链接。'
     fi
 }
 
@@ -784,7 +784,37 @@ account_reconcile() {
 }
 
 render_state() {
-    jq -es --arg stats_socket "$TRAFFIC_SOCKET" "$ACCOUNT_FILTERS"'
+    jq -es --arg stats_socket "$TRAFFIC_SOCKET" "$ACCOUNT_FILTERS
+$WIREGUARD_INBOUND_FILTERS"'
+        # Keep per-peer source bindings out of the shared direct outbound. Only
+        # expand plain, scoped direct routes, never bypass a custom route or ACL.
+        def wg_egress($state):
+            . as $config
+            | [.inbounds[] | .tag as $tag | select($state.wireguard_egress[$tag] != null)
+               | if wg_inbound_valid then . else error("绑定出口的节点须符合 WireGuard 落地模板：" + $tag) end
+               | .settings.peers[] | $state.wireguard_egress[$tag][.publicKey] as $ip
+               | select($ip != null)
+               | {node: $tag, source: .allowedIPs, ip: $ip}] as $bindings
+            | if ($bindings | length) == 0 then . else
+                ($bindings | map(.ip) | unique) as $ips
+                | def name($ip): "wg-egress-" + ($ip | gsub(":"; "-"));
+                [ $bindings[] | . as $b
+                  | (first($config.routing.rules[] | select(.inboundTag == null or
+                        (.inboundTag | index($b.node)) != null)) // {}) as $rule
+                  | if ($config.routing.script // "") != "" or $rule.inboundTag != [$b.node] or
+                       ($rule.type // "field") != "field" or
+                       ($rule | del(.type,.ruleTag,.inboundTag,.outboundTag) | length) != 0 or
+                       (any($config.outbounds[]; .tag == $rule.outboundTag and .protocol == "freedom" and
+                           (del(.tag,.protocol,.settings) | length) == 0 and (.settings // {} | length) == 0) | not)
+                    then error("WireGuard 绑定出口需要独立的普通直连路由，请核对节点 " + $b.node) else
+                      {type:"field", inboundTag:[$b.node], sourceIP:$b.source, outboundTag:name($b.ip)} end
+                ] as $rules
+                | if any($ips[]; name(.) as $tag | any($config.routing.balancers[]?;
+                       .fallbackTag == $tag or any(.selector[]?; . as $prefix | $tag | startswith($prefix))))
+                  then error("WireGuard 出口标签与负载均衡选择器冲突") else . end
+                | .outbounds += [$ips[] | {protocol:"freedom", tag:name(.), sendThrough:.}]
+                | .routing.rules = ($rules + .routing.rules)
+              end;
         def tagged:
             map(.tag | if type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\\z")
                        then . else error("无效 tag") end)
@@ -832,6 +862,9 @@ render_state() {
                 | select(.inboundTag | length > 0)
               else . end
           ))
+        | if ($state.wireguard_egress // {} | length) > 0 then
+            wg_egress($state) | (.outbounds | tagged) as $checked | .
+          else . end
         | if $state.traffic == true then stats_config($state) else . end
     ' -- "$1"
 }
@@ -2300,6 +2333,26 @@ wireguard_link_host_valid() {
     wireguard_host_valid "$host"
 }
 
+wireguard_egress_ip() {
+    local host=$1
+    if [[ $host == \[*\] ]]; then host=${host:1:-1}; fi
+    if ipv4_valid "$host" || [[ $host == *:* ]]; then
+        wireguard_host_valid "$host" || die '无效的 WireGuard 出口 IP'
+        printf '%s\n' "$host"
+    fi
+}
+
+wireguard_egress_hint() {
+    local host=${1%:*}
+    if [[ $host == \[*\] ]]; then
+        printf '仅 IPv6，落地出口绑定 %s' "${host:1:-1}"
+    elif ipv4_valid "$host"; then
+        printf '仅 IPv4，落地出口绑定 %s' "$host"
+    else
+        printf '仅 IPv4，域名须有 A 记录，落地机自动选择源 IPv4'
+    fi
+}
+
 wireguard_parse_link() {
     local link=$1 exit_key relay_key host port slot
     local pattern='^wireguard://([A-Za-z0-9_-]{43})@(\[[A-Fa-f0-9:.]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})\?peer=([A-Za-z0-9_-]{43})(&slot=([1-9][0-9]{0,2}))?$'
@@ -2376,7 +2429,7 @@ wireguard_key() {
     wireguard_relay_public "$key_file" || die '无法读取线路机 WireGuard 密钥，请检查密钥文件及权限'
 }
 
-IFS= read -r -d '' WIREGUARD_JSON_FILTERS <<'JQ' || true
+IFS= read -r -d '' WIREGUARD_INBOUND_FILTERS <<'JQ' || true
 def wg_key:
   type == "string" and test("^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]\\z") and (test("^A{43}\\z") | not);
 def wg_addresses($slot):
@@ -2386,41 +2439,9 @@ def wg_addresses($slot):
   | ["10.66.66.\($slot)/32", "fd64:0:0:66::\($suffix)/128"];
 def wg_slot:
   .allowedIPs[0] | capture("^10\\.66\\.66\\.(?<slot>[1-9][0-9]{0,2})/32\\z").slot | tonumber;
-# The userspace WireGuard resolver selects A/AAAA queries from its local tunnel addresses.
-def wg_client_network($slot; $mode):
-  (if $mode == "ipv4" then 1 else 2 end) as $count
-  | {address: (wg_addresses($slot)[:$count] | map(split("/")[0])),
-     allowedIPs: ["0.0.0.0/0", "::/0"][:$count]};
-def wg_relay_info:
-  if .protocol != "wireguard" or (.settings.address | type) != "array"
-    then error("请选择 xrayctl 原生 WireGuard 出站") else . end
-  | .settings as $s
-  | (({allowedIPs: [($s.address[0] + "/32")]} | wg_slot) // 0) as $slot
-  | (if ($s.address | length) == 1 then "ipv4" else "dual" end) as $mode
-  | if $s.noKernelTun == true and
-       $slot >= 2 and $slot <= 254 and ($s.secretKey | wg_key) and
-       ($s.peers | type == "array" and length == 1) and ($s.peers[0].publicKey | wg_key) and
-       ($s.peers[0].endpoint | type) == "string" and
-       {address: $s.address, allowedIPs: $s.peers[0].allowedIPs} == wg_client_network($slot; $mode)
-    then {slot: $slot, mode: $mode} else error("当前上游不符合 xrayctl WireGuard 线路配置") end;
-def wg_ipv4_socket: {sockopt: {domainStrategy: "ForceIPv4"}};
-def wg_mode_info:
-  wg_relay_info as $info
-  | (.settings.peers[0].endpoint | test("^[A-Za-z0-9.-]*[A-Za-z][A-Za-z0-9.-]*:[0-9]+$")) as $domain
-  | if has("targetStrategy") or (.settings | has("domainStrategy")) or
-       (has("streamSettings") and ($info.mode != "ipv4" or ($domain | not) or .streamSettings != wg_ipv4_socket)) or
-       ((.settings.remoteDNS // []) | length > 0 and all(.[]; contains(":")))
-    then error("此出站有自定义解析或传输设置，请通过出站 JSON 调整")
-    else $info + {domain: $domain} end;
-def wg_set_network($slot; $mode):
-  wg_client_network($slot; $mode) as $net
-  | .settings.address = $net.address | .settings.peers[0].allowedIPs = $net.allowedIPs;
-def wg_next_slot:
-  map(wg_slot) as $taken
-  | first(range(2; 255) as $candidate | select(($taken | index($candidate)) == null) | $candidate)
-    // error("WireGuard 对端地址已用完");
 def wg_inbound_valid:
-  try (
+  # Materialize the result so jq 1.6 does not catch errors in subsequent filters.
+  [try (
     .protocol == "wireguard" and keys == ["listen", "port", "protocol", "settings", "tag"] and
     (.settings | keys == ["address", "peers", "secretKey"] and (.secretKey | wg_key) and
       .address == ["10.66.66.1", "fd64:0:0:66::1"] and
@@ -2429,10 +2450,65 @@ def wg_inbound_valid:
           ((wg_slot // 0) as $slot | $slot >= 2 and $slot <= 254 and .allowedIPs == wg_addresses($slot))) and
         (map(.publicKey) | length == (unique | length)) and
         (map(wg_slot) | length == (unique | length))))
-  ) catch false;
+  ) catch false] == [true];
+JQ
+
+IFS= read -r -d '' WIREGUARD_JSON_FILTERS <<'JQ' || true
+# The userspace WireGuard resolver selects A/AAAA queries from its local tunnel addresses.
+def wg_client_network($slot; $mode):
+  (if $mode == "ipv4" then [0] elif $mode == "ipv6" then [1] else [0,1] end) as $families
+  | {address: (wg_addresses($slot) | [.[$families[]] | split("/")[0]]),
+     allowedIPs: (["0.0.0.0/0", "::/0"] | [.[$families[]]])};
+def wg_client_slot:
+  if startswith("fd64:0:0:66::") then
+    capture("^fd64:0:0:66::(?<hex>[0-9a-f]{1,2})\\z").hex
+    | reduce (split("")[]) as $digit (0; . * 16 + ("0123456789abcdef" | index($digit)))
+  else {allowedIPs: [(. + "/32")]} | wg_slot end;
+def wg_endpoint_mode: if startswith("[") then "ipv6" else "ipv4" end;
+def wg_domain: test("^[A-Za-z0-9.-]*[A-Za-z][A-Za-z0-9.-]*:[0-9]+$");
+def wg_relay_info:
+  if .protocol != "wireguard" or (.settings.address | type) != "array"
+    then error("请选择 xrayctl 原生 WireGuard 出站") else . end
+  | .settings as $s
+  | (($s.address[0] | strings | wg_client_slot) // 0) as $slot
+  | (if ($s.address | length) == 2 then "dual"
+     elif ($s.address[0] | contains(":")) then "ipv6" else "ipv4" end) as $mode
+  | if $s.noKernelTun == true and
+       $slot >= 2 and $slot <= 254 and ($s.secretKey | wg_key) and
+       ($s.peers | type == "array" and length == 1) and ($s.peers[0].publicKey | wg_key) and
+       ($s.peers[0].endpoint | type) == "string" and
+       {address: $s.address, allowedIPs: $s.peers[0].allowedIPs} == wg_client_network($slot; $mode)
+    then {slot: $slot, mode: $mode} else error("当前上游不符合 xrayctl WireGuard 线路配置") end;
+def wg_ipv4_socket: {sockopt: {domainStrategy: "ForceIPv4"}};
+# Limit Xray's built-in remote DNS list to reachable servers on IPv6-only tunnels.
+def wg_ipv6_dns: ["2606:4700:4700::1111","2606:4700:4700::1001"];
+def wg_mode_info:
+  wg_relay_info as $info
+  | .settings.peers[0].endpoint as $endpoint
+  | if has("targetStrategy") or (.settings | has("domainStrategy")) or
+       (has("streamSettings") and ($info.mode != "ipv4" or ($endpoint | wg_domain | not) or .streamSettings != wg_ipv4_socket)) or
+       (if ($endpoint | startswith("[")) then
+          (.settings | has("remoteDNS")) and ($info.mode != "ipv6" or .settings.remoteDNS != wg_ipv6_dns)
+        else ((.settings.remoteDNS // []) | length > 0 and all(.[]; contains(":"))) end)
+    then error("此出站有自定义解析或传输设置，请通过出站 JSON 调整")
+    else $info + {default: ($endpoint | wg_endpoint_mode)} end;
+def wg_set_network($slot; $mode):
+  wg_client_network($slot; $mode) as $net
+  | .settings.address = $net.address | .settings.peers[0].allowedIPs = $net.allowedIPs
+  | .settings.peers[0].endpoint as $endpoint
+  | if $mode == "ipv4" and ($endpoint | wg_domain) then .streamSettings = wg_ipv4_socket
+    else del(.streamSettings) end
+  | if $mode == "ipv6" then .settings.remoteDNS = wg_ipv6_dns
+    elif ($endpoint | startswith("[")) then del(.settings.remoteDNS) else . end;
+def wg_next_slot:
+  map(wg_slot) as $taken
+  | first(range(2; 255) as $candidate | select(($taken | index($candidate)) == null) | $candidate)
+    // error("WireGuard 对端地址已用完");
 def wg_managed_node($tag):
   node($tag) | if wg_inbound_valid then . else error("此入站须由 WireGuard 落地模板创建或与模板一致") end;
 JQ
+WIREGUARD_JSON_FILTERS="$WIREGUARD_INBOUND_FILTERS
+$WIREGUARD_JSON_FILTERS"
 
 wireguard_jq() {
     local filter=$1
@@ -2493,7 +2569,7 @@ wireguard_write_upstream() {
     wireguard_jq '
         {protocol: "wireguard", settings: {
           secretKey: $secret, noKernelTun: true, peers: [{publicKey: $peer, endpoint: $endpoint}]
-        }} | wg_set_network($slot; "dual")
+        }} | wg_set_network($slot; ($endpoint | wg_endpoint_mode))
     ' -n --arg endpoint "$wireguard_endpoint" --arg peer "$wireguard_exit_key" \
         --argjson slot "$wireguard_slot" --rawfile secret "$WORK/wireguard-private"
 }
@@ -2593,18 +2669,19 @@ wireguard_set_mode() {
     require_tag "$tag"
     case $mode in
         ipv4) label='仅 IPv4' ;;
+        ipv6) label='仅 IPv6' ;;
         dual) label='IPv4 和 IPv6 双栈' ;;
-        *) usage_error '用法：wireguard mode OUTBOUND {ipv4|dual}' ;;
+        *) usage_error '用法：wireguard mode OUTBOUND {ipv4|ipv6|dual}' ;;
     esac
     change_state node_mutate "$WIREGUARD_JSON_FILTERS"'
         (.config.outbounds | tag_index($tag)) as $index
         | .config.outbounds[$index] as $out
         | ($out | wg_mode_info) as $info
-        | if $mode == "ipv4" and ($out.settings.peers[0].endpoint | startswith("["))
+        | if $mode == "ipv4" and $info.default == "ipv6"
           then error("落地地址为 IPv6，请先导入使用 IPv4 地址的已配对链接")
-          else .config.outbounds[$index] = ($out | wg_set_network($info.slot; $mode)
-            | if $mode == "ipv4" and $info.domain then .streamSettings = wg_ipv4_socket
-              else del(.streamSettings) end)
+          elif $mode == "ipv6" and $info.default != "ipv6"
+          then error("请先导入使用 IPv6 地址的已配对链接")
+          else .config.outbounds[$index] = ($out | wg_set_network($info.slot; $mode))
           end
     ' --arg tag "$tag" --arg mode "$mode" || return 1
     printf 'WireGuard 出站 %s 当前为%s。请重新测试实际联通。\n' "$tag" "$label"
@@ -2622,12 +2699,13 @@ wireguard_export_profile() {
 }
 
 wireguard_peer_command() {
-    local operation=${1-} tag peer server requested_slot=0 wireguard_exit_key= wireguard_relay_key wireguard_endpoint wireguard_slot
+    local operation=${1-} tag peer server requested_slot=0 wireguard_exit_key= wireguard_relay_key wireguard_endpoint= wireguard_slot host= egress=
     case "$operation" in
         list)
             (( $# == 2 )) || usage_error '用法：wireguard peer list TAG'
             require_tag "$2"
-            wireguard_jq 'wg_managed_node($tag).settings.peers | map(. + {slot: wg_slot}) | sort_by(.slot)' \
+            wireguard_jq '.wireguard_egress[$tag] as $ips | wg_managed_node($tag).settings.peers
+                | map(. + {slot: wg_slot, sendThrough: $ips[.publicKey]}) | sort_by(.slot)' \
                 --arg tag "$2" "$STATE"
             return
             ;;
@@ -2647,6 +2725,7 @@ wireguard_peer_command() {
         if wireguard_parse_link "$3"; then
             peer=$wireguard_relay_key
             requested_slot=$wireguard_slot
+            host=${wireguard_endpoint%:*}
         else
             peer=$(wireguard_parse_identity "$3") || die '无效的线路机 WireGuard 配对链接'
         fi
@@ -2656,11 +2735,16 @@ wireguard_peer_command() {
     server=$(wireguard_server_public "$tag") || die '无法读取 WireGuard 落地入站'
     [[ -z $wireguard_exit_key || $wireguard_exit_key == "$server" ]] || die '此配对链接属于其他 WireGuard 落地节点'
     [[ $server != "$peer" ]] || die '不能将落地机的 WireGuard 公钥用作对端公钥'
+    if [[ $operation == add ]]; then
+        if [[ -z $host ]]; then host=$(jq -r --arg tag "$tag" '.advertise[$tag] // ""' "$STATE") || return 1; fi
+        egress=$(wireguard_egress_ip "$host") || return 1
+    fi
     change_state node_mutate "$WIREGUARD_JSON_FILTERS"'
         (.config.inbounds | tag_index($tag)) as $index
         # jq 1.6 mis-evaluates this validation inside an update assignment.
-        | if (.config.inbounds[$index] | wg_inbound_valid) then .
-          else error("此入站须由 WireGuard 落地模板创建或与模板一致") end
+        | if (.config.inbounds[$index] | wg_inbound_valid | not) then error("此入站须由 WireGuard 落地模板创建或与模板一致")
+          elif $requested != 0 and (.config.inbounds[$index].port | tostring) != $port
+          then error("此回传链接的 UDP 端口与落地节点不一致，请重新导出配对链接") else . end
         | .config.inbounds[$index].settings.peers |= (
             (first(.[] | select(.publicKey == $peer)) // null) as $existing
             | if $operation == "remove" then
@@ -2676,7 +2760,15 @@ wireguard_peer_command() {
                 | . + [{publicKey: $peer, allowedIPs: wg_addresses($slot)}]
               end
         )
-    ' --arg tag "$tag" --arg peer "$peer" --arg operation "$operation" --argjson requested "$requested_slot"
+        | if $egress != "" then .wireguard_egress[$tag][$peer] = $egress
+          else del(.wireguard_egress[$tag][$peer])
+            | if (.wireguard_egress[$tag] | length) == 0 then del(.wireguard_egress[$tag]) else . end
+            | if (.wireguard_egress | length) == 0 then del(.wireguard_egress) else . end
+          end
+    ' --arg tag "$tag" --arg peer "$peer" --arg operation "$operation" --argjson requested "$requested_slot" \
+        --arg egress "$egress" --arg port "${wireguard_endpoint##*:}" || return 1
+    if [[ -n $egress ]]; then printf '已将该线路机的出口 IP 配置为 %s。此地址须能在落地机本地绑定。\n' "$egress"
+    elif [[ $operation == add && -n $host ]]; then printf '%s\n' '域名链接默认使用 IPv4 出网，由落地机选择源 IPv4。'; fi
 }
 
 wireguard_list() {
@@ -3183,7 +3275,8 @@ node_configure() {
                     wireguard_host_valid "$host" || die '请输入有效的落地机 IP 或域名'
                 fi
                 protocol=wireguard
-                listen=${options[--listen]-0.0.0.0}
+                if [[ $host == *:* ]]; then listen=${options[--listen]-::}
+                else listen=${options[--listen]-0.0.0.0}; fi
                 port=${options[--port]-51820}
             else
                 [[ ! ${options[--host]+set} ]] || usage_error '落地机 --host 仅适用于原生 WireGuard'
@@ -3314,9 +3407,14 @@ node_configure() {
             "${reality_arg[@]}" > "$WORK/node.json" || return 1
     fi
 
+    local egress=
+    if [[ $mode == exit && $protocol == wireguard && -n $wireguard_peer_key ]]; then
+        egress=$(wireguard_egress_ip "$host") || return 1
+    fi
     change_state node_mutate "$WIZARD_ROUTING_FILTERS"'
         if any(.config.inbounds[]; .tag == $tag) then error("节点名已存在：" + $tag)
         else .config.inbounds += [($inbound[0] | .tag = $tag)] end
+        | if $egress != "" then .wireguard_egress[$tag][$inbound[0].settings.peers[0].publicKey] = $egress else . end
         | if $host != "" then .advertise[$tag] = $host else . end
         | if $disabled then .disabled_nodes += [$tag] else . end
         | if $entrypoint == "wizard" then
@@ -3340,7 +3438,7 @@ node_configure() {
           else . end
     ' --arg tag "$node_tag" --slurpfile inbound "$WORK/node.json" --arg host "$host" --argjson disabled "$disabled" \
         --arg mode "$mode" --arg source "$source" --arg entrypoint "$entrypoint" --arg upstream_tag "$upstream_tag" \
-        --arg reuse "${options[--outbound]-}" "${upstream_arg[@]}"
+        --arg egress "$egress" --arg reuse "${options[--outbound]-}" "${upstream_arg[@]}"
 }
 
 wizard_probe_config() {
@@ -3463,6 +3561,10 @@ wizard_probe_http_request() {
 
 wizard_probe_ipv4_comparison() {
     local url=$1 proxy_port=$2 facts=$3 host addresses ipv4 result status upstream
+    if jq -e '.wireguard_mode == "ipv6"' <<< "$facts" >/dev/null; then
+        print_error 'WireGuard 出站仅使用 IPv6，请检查目标域名的 AAAA 记录和落地机 IPv6 出网。'
+        return 0
+    fi
     host=${url#*://}
     host=${host%%[/?#]*}
     host=${host%%:*}
@@ -3478,7 +3580,7 @@ wizard_probe_ipv4_comparison() {
     if result=$(wizard_probe_http_request "$url" "$proxy_port" 4 6 --connect-to "::$ipv4:" 2>/dev/null); then
         if [[ $result =~ ^[1-5][0-9]{2}$ ]]; then
             printf 'IPv4 对照成功（HTTP %s）。同一站点经本机解析得到的 IPv4 可达。请核对落地链路的 DNS 返回地址和 IPv6 出网。\n' "$result" >&2
-            upstream=$(jq -r 'select(.wireguard_mode == "dual") | .upstream' <<< "$facts") || return 0
+            upstream=$(jq -r 'select(.wireguard_mode == "dual" and .wireguard_default != "ipv6") | .upstream' <<< "$facts") || return 0
             if [[ -n $upstream ]]; then
                 printf '若落地机已关闭 IPv6，在线路机的「连接与路由」中将 WireGuard 出站 %s 切换为仅 IPv4，再重新测试。\n' "$upstream" >&2
             fi
@@ -3597,7 +3699,7 @@ wizard_wg_receipt_key() {
 
 wizard_export_probe_receipt() {
     local tag=$1 upstream=${2:-upstream} wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
-    local reply payload timestamp signature kind host port user password
+    local reply payload timestamp signature kind host port user password egress
     require_tag "$tag"
     require_tag "$upstream"
     kind=$(node_jq '.config.outbounds | .[tag_index($tag)].protocol' -r --arg tag "$upstream" "$STATE") || return 1
@@ -3610,7 +3712,8 @@ wizard_export_probe_receipt() {
             openssl pkey -in "$BASE/wireguard-relay.pem" -passin pass: -outform DER \
                 > "$WORK/wizard-receipt-private.der" 2>/dev/null || return 1
             wizard_wg_receipt_key "$wireguard_exit_key" || return 1
-            payload="xrayctl-check://wireguard/$wireguard_relay_key?exit=$wireguard_exit_key&slot=$wireguard_slot&port=${wireguard_endpoint##*:}&time=$timestamp"
+            egress=$(wireguard_egress_ip "${wireguard_endpoint%:*}") || return 1
+            payload="xrayctl-check://wireguard/$wireguard_relay_key?exit=$wireguard_exit_key&slot=$wireguard_slot&port=${wireguard_endpoint##*:}${egress:+&ip=$egress}&time=$timestamp"
             ;;
         trojan|socks)
             reply=$(node_jq '
@@ -3687,7 +3790,8 @@ wizard_tcp_verify_receipt() {
 
 wizard_import_probe_receipt() {
     local tag=${1:-} proof=${2:-} payload timestamp signature now fingerprint facts key_file
-    local wg_pattern='^xrayctl-check://wireguard/([A-Za-z0-9_-]{43})\?exit=([A-Za-z0-9_-]{43})&slot=([1-9][0-9]{0,2})&port=([1-9][0-9]{0,4})$'
+    local wg_peer= wg_ip=
+    local wg_pattern='^xrayctl-check://wireguard/([A-Za-z0-9_-]{43})\?exit=([A-Za-z0-9_-]{43})&slot=([1-9][0-9]{0,2})&port=([1-9][0-9]{0,4})(&ip=([A-Fa-f0-9:.]+))?$'
     local tcp_pattern='^xrayctl-check://(trojan|socks|socks-tls)/(\[[A-Fa-f0-9:.]+\]|[A-Za-z0-9.-]+):([1-9][0-9]{0,4})\?user=(-|[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})$'
     (( $# == 2 )) || usage_error '用法：wizard verify TAG RECEIPT'
     require_tag "$tag"
@@ -3703,6 +3807,7 @@ wizard_import_probe_receipt() {
         die '请先完成该落地节点的配置和配对'
     fi
     if [[ $payload =~ $wg_pattern ]]; then
+        wg_peer=${BASH_REMATCH[1]} wg_ip=${BASH_REMATCH[6]:-}
         wizard_wg_verify_receipt "$tag" "${BASH_REMATCH[@]:1:4}" || die '无法核对 WireGuard 对端'
         key_file=$WORK/wizard-receipt-key
     elif [[ $payload =~ $tcp_pattern ]]; then
@@ -3712,6 +3817,10 @@ wizard_import_probe_receipt() {
         die '这条凭据的落地链路类型无效'
     fi
     wizard_probe_hmac "$key_file" "${proof%&mac=*}" "$signature" || die '联通验证凭据校验失败'
+    if [[ -n $wg_peer ]] && ! jq -e --arg tag "$tag" --arg peer "$wg_peer" --arg ip "$wg_ip" \
+        '(.wireguard_egress[$tag][$peer] // "") == $ip' "$STATE" >/dev/null; then
+        die '联通验证凭据与当前出口 IP 绑定不符，请在落地机登记最新的线路机回传链接后重新测试'
+    fi
     wizard_record_probe "$tag" "$fingerprint" || die '无法保存联通结果，请重新检查配置状态'
     printf '联通正常。已验证线路机的实际转发测试。\n'
 }
@@ -3735,6 +3844,12 @@ node_edit() {
         (.config.inbounds | tag_index($tag)) as $index
         | if $inbound[0] != null then
             .config.inbounds[$index] = ($inbound[0] | .tag = $tag) | del(.disabled_users[$tag], .bindings[$tag], .account_ids[$tag])
+            | if .wireguard_egress[$tag] != null then
+                [$inbound[0] | select(.protocol == "wireguard") | .settings.peers[]?.publicKey] as $keys
+                | .wireguard_egress[$tag] |= with_entries(select(.key as $key | ($keys | index($key)) != null))
+                | if (.wireguard_egress[$tag] | length) == 0 then del(.wireguard_egress[$tag]) else . end
+                | if (.wireguard_egress | length) == 0 then del(.wireguard_egress) else . end
+              else . end
           else . end
         | if $host != "" then .advertise[$tag] = $host else . end
     ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host"
@@ -3827,7 +3942,7 @@ wizard_configure_command() {
             if jq -e '.protocol == "wireguard"' "$WORK/wizard-upstream.json" >/dev/null; then
                 if outbound=$(node_jq '.wizard_upstreams[$tag]' -r --arg tag "$tag" "$STATE") &&
                    reply=$(wireguard_export_reply "$outbound"); then
-                    printf 'WireGuard 线路机回传链接。请在落地机登记。\n%s\n' "$reply"
+                    printf '请在落地机登记此回传链接以同步出口 IP。\n%s\n' "$reply"
                 else
                     print_error '上游已保存，可从配置向导重新导出线路机回传链接'
                 fi
@@ -3870,7 +3985,8 @@ node_toggle_or_delete() {
         (.config.inbounds | tag_index($tag)) as $index
         | if $operation == "delete" then
             del(.config.inbounds[$index], .disabled_users[$tag], .advertise[$tag],
-                .wizard_roles[$tag], .wizard_upstreams[$tag])
+                .wizard_roles[$tag], .wizard_upstreams[$tag], .wireguard_egress[$tag])
+            | if (.wireguard_egress | length) == 0 then del(.wireguard_egress) else . end
             | .disabled_nodes -= [$tag]
             | .config.routing.rules |= ((. // []) | map(
                 if (.inboundTag | type == "array" and index($tag) != null) then
@@ -4348,6 +4464,7 @@ HELP
 菜单 9 根据现有配置推荐下一步。create 可在已管理的 Xray 上增设节点，init 用于初始配置。
 create relay 用 --outbound 指定已有落地机出站，与导入链接或上游文件的选项互斥。
 省略上游时会阻断此入口的流量，稍后可用 route TAG OUTBOUND 选择已有出站，或用 relay 导入链接。
+导入原生 WireGuard 链接后，请在落地机登记回传链接。IP 地址将绑定为出口，域名默认走 IPv4。
 probe 从本机通过选中的入站请求 HTTP(S) 地址，默认 https://example.com/。
 verify 在线路机测试成功后，导入属于本落地节点的联通验证凭据。
 repair 补齐已管理实例的缺失文件，缺少内核或 Geo 数据时需要固定版本。
@@ -4369,17 +4486,17 @@ standalone 创建入站，沿用默认直连出站。add 选项见 help add。
 relay 创建入站和上游出站，只将该入站的流量发往上游。
       --upstream 接受权限不宽于 600 的原生出站 JSON，普通 SOCKS 上游须经加密隧道。
       --exit-link 读取权限不宽于 600 的落地机链接文件，可用 SOCKS5 + TLS、Trojan + TLS、私网 SOCKS5 或 WireGuard 链接。
-      --wireguard-link 读取落地机 WireGuard 链接文件。使用待配对链接时会自动生成或沿用本机密钥，
-      部署成功后用 wireguard relay-link upstream 取回传链接，到落地机执行 wireguard peer add TAG LINK。
+      --wireguard-link 读取落地机 WireGuard 链接文件。地址为 IP 时仅使用对应地址族，域名默认使用 IPv4。
+      部署后用 wireguard relay-link upstream 取回传链接，在落地机用 wireguard peer add TAG LINK 同步出口。
 exit 提供证书名和域名时创建 Trojan TLS，默认 TCP 443。
      --socks-tls 使用 Xray 加密 SOCKS5 的 TCP 连接，默认 TCP 443，需要域名及线路机信任的匹配证书。
      普通 SOCKS5 模板默认 TCP 1080。账号密码和流量由已有 VPN 或加密隧道保护。
      普通 SOCKS5 的 --listen 填落地机自己的隧道 IP。--source 填线路机的隧道 IP 或 CIDR。
      TLS 的 --domain 填线路机可访问的落地机域名。TCP 模板的 --source 填落地机实际看到的线路机来源 IP 或 CIDR。
      可用 firewall apply 同时限制主机 TCP 连接。
-     --wireguard 创建原生 WireGuard 入站，默认 0.0.0.0、UDP 51820。
+     --wireguard 创建原生 WireGuard 入站，默认 UDP 51820。--host 为 IPv6 时默认监听 ::，否则监听 0.0.0.0。
      --host 填落地机自己的 IP 或域名，须能从线路机访问，供 wireguard invite TAG 使用。
-     可提前填入 wireguard relay-link 导出的未绑定链接或对端公钥，也可在部署后登记线路机回传链接。
+     预填未绑定链接或对端公钥时按 --host 设置出口。部署后可登记线路机回传链接以更新出口。
 HELP
             ;;
         wireguard)
@@ -4387,7 +4504,7 @@ HELP
 用法：bash xrayctl.sh wireguard key
 用法：bash xrayctl.sh wireguard relay-link [OUTBOUND]
 用法：bash xrayctl.sh wireguard list
-用法：bash xrayctl.sh wireguard mode OUTBOUND {ipv4|dual}
+用法：bash xrayctl.sh wireguard mode OUTBOUND {ipv4|ipv6|dual}
 用法：bash xrayctl.sh wireguard invite TAG [HOST]
 用法：bash xrayctl.sh wireguard peer list TAG
 用法：bash xrayctl.sh wireguard peer add TAG {PEER_KEY|RELAY_LINK}
@@ -4400,9 +4517,11 @@ HELP
 
 key 在本机生成或查看 xrayctl 线路机公钥。relay-link 可在安装 Xray 前导出线路机的未绑定配对链接。
 invite 导出落地机待配对链接，供线路机 init relay 导入。随后在线路机用 relay-link upstream 导出回传链接，
-在落地机用 peer add 登记。list 查看 WireGuard 入站和出站。
-落地机关闭 IPv6 后，在线路机用 mode upstream ipv4 将对应出站设为仅 IPv4，用 dual 恢复双栈。
-切换影响共用该出站的所有节点，保留密钥和配对。落地地址须为 IPv4 或有 A 记录的域名。
+在落地机用 peer add 登记。更换地址后重新登记回传链接即可替换同一公钥的绑定。peer list 的 sendThrough 显示绑定。
+线路机导入 IP 链接时仅走对应地址族，落地机以该 IP 为源地址，须能在本机绑定。域名须有 A 记录，默认走 IPv4，
+由落地机自动选择源 IPv4。使用未绑定链接或公钥添加新对端时按节点的连接地址设置出口。
+mode 用于调整已有出站，ipv4 适用于 IPv4 地址或域名，ipv6 适用于 IPv6 地址。dual 仅适合未绑定单个 IP 的双栈落地机。
+切换影响共用该出站的所有节点，保留密钥和配对。list 查看 WireGuard 入站和出站。
 HOST 填落地机自己的 IPv4、IPv6 或域名，须能从线路机访问。同一节点有多个对端时，导出须指定对端公钥。
 link 导出的配对链接供 xrayctl 线路机使用。profile 导出标准 WireGuard 配置模板，私钥在对应客户端本机填写。
 system 由 Linux 创建可供 SOCKS5 监听的 WireGuard 接口，可在安装 Xray 前使用。线路机运行 key，
@@ -5356,14 +5475,19 @@ menu_execute() {
     menu_show_result "$title" "$status" "$action" "$result_page"
 }
 
+menu_confirm_wireguard_peer() {
+    local tag=$1 link=$2
+    menu_wizard_change "落地节点 $tag 的隧道编号 $wireguard_slot 将使用$(wireguard_egress_hint "$wireguard_endpoint")。若已有出口绑定将替换，Xray 可能短暂重启。" \
+        wireguard peer add "$tag" "$link"
+}
+
 menu_pair_wireguard() {
     local tag=$1 link wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
     menu_screen '登记线路机'
     while IFS= menu_read '线路机回传链接（留空稍后登记）：' link; do
         [[ -n $link ]] || return 0
         if wireguard_parse_link "$link"; then
-            menu_wizard_change "仅为落地节点 $tag 登记线路机，使用隧道地址编号 $wireguard_slot。Xray 可能短暂重启。" \
-                wireguard peer add "$tag" "$link"
+            menu_confirm_wireguard_peer "$tag" "$link"
             return
         fi
         print_error '请输入线路机部署完成后显示的 WireGuard 回传链接。'
@@ -6418,6 +6542,9 @@ menu_exit_address_hint() {
     case "$1" in
         tls) menu_text '填写线路机能访问的落地机域名，TLS 证书须匹配这个域名。' 0 '' ;;
         socks) menu_text '填写这台落地机自己的隧道 IP，例如 10.50.0.2。' 0 '' ;;
+        wireguard)
+            menu_text '填写线路机能访问的落地机地址。填写 IP 时将绑定该 IP 出网，地址须在本机可用。填写域名时默认走 IPv4，须有 A 记录。' 0 ''
+            ;;
         *)
             menu_text '填写这台落地机自己的 IP 或域名，线路机将通过这个地址连接。' 0 ''
             menu_text '公网连接用落地机的公网 IP 或解析到它的域名。走私网可用落地机的私网 IP。' 0 ''
@@ -6655,6 +6782,7 @@ menu_deploy_role() (
         printf '节点 %s 将复用落地机出站 %s，保留原出站配置。\n' "$name" "$selected_outbound"
     elif [[ $upstream_protocol == wireguard ]]; then
         printf '上游将使用原生 WireGuard，落地地址为 %s（UDP）。\n' "$wireguard_endpoint"
+        printf '登记回传链接后使用%s。\n' "$(wireguard_egress_hint "$wireguard_endpoint")"
     elif [[ $upstream_protocol == socks ]]; then
         printf '上游将使用认证 SOCKS5，经已有加密隧道访问 %s 的 TCP %s 端口。\n' "$upstream_host" "$upstream_port"
     elif [[ $upstream_protocol == socks-tls ]]; then
@@ -6744,10 +6872,10 @@ menu_deploy_role() (
         fi
     fi
     menu_deployed_connection "$name" "$protocol" "$domain" "$role"
-    if [[ $wireguard_pending == yes ]]; then
+    if [[ $upstream_protocol == wireguard ]]; then
         upstream_tag=$(jq -r --arg tag "$name" '.wizard_upstreams[$tag] // "upstream"' -- "$STATE") || return 1
         if pairing_link=$("$BASH" "$SCRIPT_PATH" wireguard relay-link "$upstream_tag"); then
-            printf '\n线路机回传链接。回落地机按 a 登记，或从主菜单选 1 → 3。\n%s\n' "$pairing_link"
+            printf '\n线路机回传链接。请在落地机按 a 或选 1 → 3 登记，以同步出口 IP。\n%s\n' "$pairing_link"
         else
             printf '可在线路机选 1 → 10 重新导出回传链接。\n' >&2
         fi
@@ -6908,9 +7036,9 @@ menu_wireguard_peer_rows() {
     local offset=$1 limit=$2 tag=$3
     [[ -r $STATE && ! -L $STATE ]] || return 0
     wireguard_jq "$MENU_PICK_FILTER"'
-        wg_managed_node($tag).settings.peers | sort_by(wg_slot)
+        .wireguard_egress[$tag] as $ips | wg_managed_node($tag).settings.peers | sort_by(wg_slot)
         | menu_rows($offset; $limit; .[]
-          | [.publicKey, "隧道编号 \(wg_slot) · \(.publicKey)", (.allowedIPs | join("、"))])
+          | [.publicKey, "隧道编号 \(wg_slot) · \(.publicKey)", "出口 " + ($ips[.publicKey] // "系统选择") + " · " + (.allowedIPs | join("、"))])
         | @tsv
     ' -r --arg tag "$tag" --argjson offset "$offset" --argjson limit "$limit" "$STATE"
 }
@@ -6948,6 +7076,7 @@ menu_wireguard_export_selected() {
 
 menu_wireguard_landing_action() {
     local operation=$1 tag=${2:-} wg_landing_row wg_chosen_peer link status
+    local wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
     if [[ -z $tag ]]; then
         menu_pick_page wg_landing_row '选择 WireGuard 落地节点' --empty '没有 WireGuard 落地节点。' \
             menu_wireguard_target_rows inbound || { status=$?; [[ $status == 2 ]]; return; }
@@ -6958,7 +7087,11 @@ menu_wireguard_landing_action() {
             menu_screen '登记线路机或添加对端'
             IFS= menu_read '线路机回传链接或对端公钥（留空返回）：' link || return 1
             [[ -n $link ]] || return 0
-            menu_execute '登记线路机或添加对端' wireguard peer add "$tag" "$link"
+            if wireguard_parse_link "$link"; then
+                menu_confirm_wireguard_peer "$tag" "$link"
+            else
+                menu_execute '登记线路机或添加对端' wireguard peer add "$tag" "$link"
+            fi
             ;;
         invite) menu_wireguard_export_selected invite "$tag" ;;
         *)
@@ -7166,6 +7299,7 @@ def wizard_facts($state):
      upstream_protocol: (if $kind == "upstream" then $target.protocol else "" end),
      upstream_security: (if $kind == "upstream" then ($target.streamSettings.security // "none") else "" end),
      wireguard_mode: (if $target.protocol == "wireguard" then (try ($target | wg_mode_info.mode) catch "manual") else "" end),
+     wireguard_default: (if $target.protocol == "wireguard" then (try ($target.settings.peers[0].endpoint | wg_endpoint_mode) catch "") else "" end),
      peers: (if .protocol == "wireguard" and (.settings.peers | type) == "array" then (.settings.peers | length) else 0 end),
      pairing: (if .protocol == "wireguard" then
        if wg_inbound_valid then
@@ -7576,7 +7710,7 @@ menu_wizard_upstream() (
     [[ -n $link ]] || return 0
     if [[ $link == wireguard://* ]]; then
         wireguard_parse_invite "$link" || wireguard_parse_link "$link" || { print_error '无效的落地机 WireGuard 链接'; return 1; }
-        type=WireGuard target=$wireguard_endpoint
+        type=WireGuard target="$wireguard_endpoint。登记回传链接后使用$(wireguard_egress_hint "$wireguard_endpoint")"
     else
         deployment_parse_link "$link" || { print_error '无效的落地机连接链接'; return 1; }
         type=$upstream_protocol target=$upstream_host port=$upstream_port
@@ -7726,9 +7860,10 @@ menu_wizard_do() {
         reply)
             if [[ -n $upstream ]]; then menu_execute '线路机回传链接' wireguard relay-link "$upstream"; fi
             ;;
-        wg-ipv4|wg-dual)
+        wg-ipv4|wg-ipv6|wg-dual)
             if [[ $operation == wg-ipv4 ]]; then value='仅 IPv4，无法访问纯 IPv6 目标'
-            else value='IPv4 和 IPv6 双栈，请先确认落地机能使用 IPv6 出网'; fi
+            elif [[ $operation == wg-ipv6 ]]; then value='仅 IPv6，无法访问纯 IPv4 目标'
+            else value='双栈，请先确认落地机未绑定单个出口 IP 且有双栈出网能力'; fi
             menu_wizard_change "WireGuard 出站 $upstream 将使用$value。所有共用此出站的节点都会受影响。保留现有配对，Xray 可能短暂重启。" \
                 wireguard mode "$upstream" "${operation#wg-}"
             ;;
@@ -7823,9 +7958,10 @@ menu_wizard_links() {
     if [[ $role == relay ]]; then choices+=("$share|menu_wizard_do export $tag $role"); fi
     choices+=("测试实际联通|menu_wizard_do probe $tag $role")
     if [[ $role == relay ]]; then
-        case $(jq -r .wireguard_mode <<< "$node") in
-            dual) choices+=("WireGuard 出站改为仅 IPv4（落地机已关闭 IPv6）|menu_wizard_do wg-ipv4 $tag $role") ;;
-            ipv4) choices+=("WireGuard 出站恢复双栈（IPv4 和 IPv6）|menu_wizard_do wg-dual $tag $role") ;;
+        case $(jq -r '.wireguard_mode + "/" + .wireguard_default' <<< "$node") in
+            dual/ipv6) choices+=("WireGuard 出站改为仅 IPv6|menu_wizard_do wg-ipv6 $tag $role") ;;
+            dual/ipv4) choices+=("WireGuard 出站改为仅 IPv4|menu_wizard_do wg-ipv4 $tag $role") ;;
+            ipv4/*|ipv6/*) choices+=("WireGuard 出站恢复双栈（IPv4 和 IPv6）|menu_wizard_do wg-dual $tag $role") ;;
         esac
     fi
     menu_page "连接与路由 · $tag" '返回' --step "${choices[@]}" || [[ $? == 2 ]]
@@ -7880,6 +8016,7 @@ menu_wizard_progress() {
         case ${data[16]} in
             dual) upstream_label+=' · IPv4 和 IPv6 双栈' ;;
             ipv4) upstream_label+=' · 仅 IPv4' ;;
+            ipv6) upstream_label+=' · 仅 IPv6' ;;
         esac
         menu_wizard_row 上游 "$upstream_label"
     fi
