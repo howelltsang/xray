@@ -5047,6 +5047,79 @@ menu_pick_page() {
     done
 }
 
+menu_local_ip_rows() {
+    local offset=$1 limit=$2
+    local -a rows=()
+    if [[ -n $3 ]]; then
+        mapfile -t rows <<< "$3"
+        if (( offset < ${#rows[@]} )); then printf '%s\n' "${rows[@]:offset:limit}"; fi
+    fi
+}
+
+menu_pick_local_ip() {
+    local destination=$1 purpose=$2 interfaces candidate device family scope description rows=
+    if ! interfaces=$(LC_ALL=C ip -o address show up 2>/dev/null); then
+        print_error '无法读取本机网卡地址。'
+        return 3
+    fi
+    while IFS=$'\t' read -r candidate device family scope; do
+        [[ -n $candidate ]] || continue
+        if [[ $purpose != listen && $scope != global ]]; then continue; fi
+        if [[ $purpose == tunnel ]] && ! private_network_prefix "$candidate" >/dev/null; then continue; fi
+        description="$family · $device"
+        if [[ $scope == host ]]; then description+=' · 仅本机'; fi
+        printf -v rows '%s%s\t%s\t%s\n' "$rows" "$candidate" "$candidate" "$description"
+    done < <(LC_ALL=C awk '
+        $3 == "inet" || $3 == "inet6" {
+            scope = ""
+            usable = 1
+            for (i = 5; i <= NF; i++) {
+                if ($i == "scope") scope = $(i+1)
+                if ($i ~ /^(tentative|dadfailed|deprecated)$/) usable = 0
+            }
+            if (!usable || (scope != "global" && scope != "host")) next
+            split($4, address, "/")
+            device = $2
+            sub(/@.*/, "", device)
+            family = ($3 == "inet" ? "IPv4" : "IPv6")
+            printf "%s\t%s\t%s\t%s\n", address[1], device, family, scope
+        }
+    ' <<< "$interfaces")
+    menu_pick_page "$destination" '选择本机 IP' --empty '未找到可用的本机 IP，按 0 返回。' \
+        menu_local_ip_rows "${rows%$'\n'}"
+}
+
+menu_read_local_address() {
+    local prompt=$1 purpose=$3 entered selected
+    local -n result_address=$2
+    while :; do
+        menu_text '[i] 查询并选择本机 IP，也可直接输入地址。' 0 ''
+        menu_read "$prompt" entered || return 1
+        if [[ $entered != i && $entered != I ]]; then
+            result_address=$entered
+            return 0
+        fi
+        if menu_pick_local_ip selected "$purpose"; then
+            printf '已选择本机 IP %s。\n' "$selected"
+            result_address=$selected
+            return 0
+        else
+            case $? in 2|3) ;; *) return 1 ;; esac
+        fi
+    done
+}
+
+menu_show_local_ips() {
+    local selected
+    if menu_pick_local_ip selected listen; then
+        menu_screen '本机 IP'
+        printf '%s\n' "$selected"
+    else
+        case $? in 2) return 0 ;; 3) ;; *) return 1 ;; esac
+    fi
+    menu_read '按 Enter 返回：' selected
+}
+
 menu_tls_transport() {
     local protocol=$1 default_vision=$2 preset=${4:-} transport= path service_name answer
     local -n transport_options=$3
@@ -5104,17 +5177,17 @@ menu_add_protocol() {
     menu_screen '节点设置'
     if menu_read_new_tag name '节点名' inbounds node1; then :; else [[ $? == 2 ]]; return; fi
     menu_read '端口 [443]：' port || return 1
-    menu_read '监听地址 [127.0.0.1]：' address || return 1
+    menu_read_local_address '监听地址 [127.0.0.1]：' address listen || return 1
     address=${address:-127.0.0.1}
     args=(--protocol "$protocol" --port "${port:-443}" --listen "$address")
     case "$protocol/$security" in
         vless/reality)
             menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
-            menu_read '客户端连接的服务器域名或 IP：' host || return 1
+            menu_read_local_address '客户端连接的服务器域名或 IP：' host connect || return 1
             args+=(--security reality --target "$target" --host "$host")
             ;;
         shadowsocks/*)
-            menu_read '用于生成链接的服务器域名或 IP（可留空）：' host || return 1
+            menu_read_local_address '用于生成链接的服务器域名或 IP（可留空）：' host connect || return 1
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         socks/*|http/*)
@@ -5122,7 +5195,7 @@ menu_add_protocol() {
                 menu_confirm '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
                 [[ $answer != yes ]] || args+=(--allow-cleartext)
             fi
-            menu_read '用于生成链接的地址（可留空）：' host || return 1
+            menu_read_local_address '用于生成链接的地址（可留空）：' host connect || return 1
             if [[ -z $host ]] && ip_is_loopback "$address"; then host=$address; fi
             [[ -z $host ]] || args+=(--host "$host")
             ;;
@@ -5969,7 +6042,11 @@ menu_node_edit_field() {
         json) prompt='节点 JSON 文件路径' ;;
     esac
     menu_screen "编辑节点 · $tag"
-    IFS= menu_read "$prompt（留空取消）：" value || return 1
+    if [[ $field == host ]]; then
+        menu_read_local_address "$prompt（留空取消）：" value connect || return 1
+    else
+        IFS= menu_read "$prompt（留空取消）：" value || return 1
+    fi
     if [[ -n $value ]]; then menu_execute '编辑节点' edit "$tag" "--$field=$value"; fi
 }
 
@@ -6336,7 +6413,8 @@ menu_network() {
         '配置|menu_config' \
         '证书|menu_certs' \
         '防火墙|menu_firewall' \
-        '本机 IPv6|menu_ipv6'
+        '本机 IPv6|menu_ipv6' \
+        '查询本机 IP|menu_show_local_ips'
 }
 
 menu_ipv6() {
@@ -6760,7 +6838,7 @@ menu_deploy_role() (
     if [[ $role == exit && $protocol == wireguard ]]; then
         listen=::
         menu_exit_address_hint wireguard
-        menu_read '线路机可访问的落地机 IP 或域名：' wireguard_host || return 1
+        menu_read_local_address '线路机可访问的落地机 IP 或域名：' wireguard_host connect || return 1
         wireguard_host_valid "$wireguard_host" || die '请输入有效的落地机 IP 或域名'
         menu_read 'WireGuard UDP 端口 [51820]：' port || return 1
         port=${port:-51820}
@@ -6778,7 +6856,7 @@ menu_deploy_role() (
                 socks_listen_prompt="本机系统 VPN 的隧道 IP [$socks_default]："
             fi
             menu_exit_address_hint socks
-            menu_read "$socks_listen_prompt" listen || return 1
+            menu_read_local_address "$socks_listen_prompt" listen tunnel || return 1
             listen=${listen:-$socks_default}
             [[ -n $listen ]] || return 0
             if [[ -n $socks_default && $listen == "$socks_default" ]]; then
@@ -6807,7 +6885,7 @@ menu_deploy_role() (
         case "$protocol" in
             socks|http) listen=127.0.0.1 ;;
             *)
-                menu_read '客户端入站监听地址 [0.0.0.0]：' listen || return 1
+                menu_read_local_address '客户端入站监听地址 [0.0.0.0]：' listen listen || return 1
                 listen=${listen:-0.0.0.0}
                 require_ip "$listen"
                 ;;
@@ -6819,17 +6897,17 @@ menu_deploy_role() (
         port=${port:-443}
         menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
         reality_target_port "$target" >/dev/null || return 1
-        menu_read '客户端连接的服务器域名或 IP：' host || return 1
+        menu_read_local_address '客户端连接的服务器域名或 IP：' host connect || return 1
         if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
         node_args+=(--security reality --target "$target" --host "$host")
     elif [[ $protocol == shadowsocks ]]; then
         menu_read '监听端口 [443]：' port || return 1
         port=${port:-443}
         if ip_is_loopback "$listen"; then
-            menu_read "客户端连接的服务器域名或 IP [$listen]：" host || return 1
+            menu_read_local_address "客户端连接的服务器域名或 IP [$listen]：" host connect || return 1
             host=${host:-$listen}
         else
-            menu_read '客户端连接的服务器域名或 IP：' host || return 1
+            menu_read_local_address '客户端连接的服务器域名或 IP：' host connect || return 1
         fi
         if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
         node_args+=(--host "$host")
@@ -6903,11 +6981,13 @@ menu_deploy_role() (
     fi
     if [[ $protocol == wireguard ]]; then
         printf '将创建 WireGuard 落地节点 %s，监听 %s 的 UDP %s 端口。\n' "$name" "$listen" "$port"
+        printf '线路机连接地址 %s。\n' "$wireguard_host"
         menu_text '请放行对应 UDP 端口。若要启用本机来源限制，可在落地机的另一终端执行下面的命令，再输入线路机的实际来源 IP 或 CIDR。重启后请重新检查。' 0 ''
         wireguard_firewall_command_line "$((10#$port))"
         printf '部署完成后将显示落地机 WireGuard 配对链接。\n'
     else
         printf '将创建节点 %s，监听 %s 的 TCP %s 端口。\n' "$name" "$listen" "$port"
+        if [[ -n ${host:-$domain} ]]; then printf '客户端连接地址 %s。\n' "${host:-$domain}"; fi
         if [[ $role == exit ]]; then
             printf '仅转发来自线路机来源 %s 的流量。\n' "$source"
         fi
@@ -7202,7 +7282,7 @@ menu_wireguard_export_selected() {
     esac
     menu_screen "$title"
     menu_exit_address_hint wireguard
-    menu_read "线路机可访问的落地机 IP 或域名${saved_host:+ [$saved_host]}（0 返回）：" host || return 1
+    menu_read_local_address "线路机可访问的落地机 IP 或域名${saved_host:+ [$saved_host]}（0 返回）：" host connect || return 1
     [[ $host != 0 ]] || return 0
     host=${host:-$saved_host}
     [[ -n $host ]] || return 0
@@ -7280,11 +7360,35 @@ menu_system_wireguard_firewall() {
     menu_wireguard_firewall "${port:-51820}"
 }
 
+menu_system_wireguard_listen() {
+    local input peer endpoint port
+    local -a menu_args options=()
+    menu_screen '在落地机启动系统 WireGuard'
+    while IFS= menu_read '线路机公钥（也可输入 公钥 IP或域名 [端口]，留空返回）：' input; do
+        [[ -n $input && $input != 0 ]] || return 0
+        if ! menu_arguments "$input" || (( ${#menu_args[@]} < 1 || ${#menu_args[@]} > 3 )); then
+            print_error '请输入线路机公钥，可在后面加落地机地址和端口。'
+            continue
+        fi
+        peer=${menu_args[0]} endpoint=${menu_args[1]-} port=${menu_args[2]-}
+        if [[ -z $endpoint ]]; then
+            menu_read_local_address '线路机可访问的落地机 IP 或域名（留空返回）：' endpoint connect || return 1
+            [[ -n $endpoint ]] || return 0
+            menu_read 'UDP 端口（回车使用已配置端口或 51820）：' port || return 1
+        fi
+        if [[ -n $port ]]; then options+=("$port"); fi
+        menu_wizard_change "将启动系统 WireGuard，并用 $endpoint 导出落地机的配对链接。" \
+            wireguard system listen "$peer" "$endpoint" "${options[@]}"
+        return
+    done
+    return 1
+}
+
 menu_system_wireguard() {
     local guide=$'先在线路机取公钥，再在落地机填公钥并导出配对链接，最后回到线路机导入。\n确认两台主机通过隧道 IP 互通后，在落地机选 9 → 3 → 2 → 2 部署 SOCKS5。\n请放行所用 UDP 端口。若需限制来源，选 5 设置或生成一键命令。'
     menu_page '系统 WireGuard（供 SOCKS5 使用）' '返回' --guide "$guide" \
         '在线路机生成或查看公钥|wireguard system key||yes' \
-        '在落地机启动隧道并导出配对链接|wireguard system listen|线路机公钥 落地机IP或域名 [UDP 端口]（填落地机自己的地址，须能从线路机访问。空格分隔）|yes' \
+        '在落地机启动隧道并导出配对链接|menu_system_wireguard_listen' \
         '在线路机导入配对链接|wireguard system connect|wireguard-system:// 配对链接|yes' \
         '查看系统 WireGuard 状态|wireguard system status' \
         '限制系统 WireGuard UDP 来源|menu_system_wireguard_firewall'
@@ -7899,7 +8003,7 @@ menu_wizard_exit_link() {
         if ! wireguard_host_valid "$host"; then
             menu_screen '落地机连接链接'
             menu_exit_address_hint wireguard
-            menu_read '线路机可访问的落地机 IP 或域名（仅用于本次导出，留空返回）：' host || return 1
+            menu_read_local_address '线路机可访问的落地机 IP 或域名（仅用于本次导出，留空返回）：' host connect || return 1
             [[ -n $host ]] || return 0
         fi
         if [[ $mode == invite ]] || (( peers == 0 )); then
@@ -7943,7 +8047,7 @@ menu_wizard_exit_source() {
 
 menu_wizard_do() {
     local operation=$1 tag=$2 role=$3 node value answer host security protocol port user upstream suggested status link
-    local address_prompt='客户端可访问的服务器 IP 或域名'
+    local address_prompt='客户端可访问的服务器 IP 或域名' address_purpose=connect
     local -a fields
     node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
     mapfile -t fields < <(jq -r '.host, .security, .protocol, (.port // ""), .user, .upstream, .suggested_upstream, .link' <<< "$node")
@@ -7964,10 +8068,14 @@ menu_wizard_do() {
             menu_screen '设置连接地址'
             if [[ $role == exit ]]; then
                 menu_exit_address_hint "$protocol"
-                if [[ $protocol == socks ]]; then address_prompt='落地机自己的隧道 IP'
-                else address_prompt='线路机可访问的落地机 IP 或域名'; fi
+                if [[ $protocol == socks ]]; then
+                    address_prompt='落地机自己的隧道 IP'
+                    address_purpose=tunnel
+                else
+                    address_prompt='线路机可访问的落地机 IP 或域名'
+                fi
             fi
-            menu_read "$address_prompt${host:+ [当前 $host]}（留空返回）：" value || return 1
+            menu_read_local_address "$address_prompt${host:+ [当前 $host]}（留空返回）：" value "$address_purpose" || return 1
             if [[ -n $value ]]; then
                 menu_wizard_change "只更新节点 $tag 的对外地址为 $value，后续使用此地址导出链接。" \
                     wizard node "$tag" --host "$value"
