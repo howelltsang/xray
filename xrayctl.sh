@@ -3808,6 +3808,12 @@ node_toggle_or_delete() {
             del(.config.inbounds[$index], .disabled_users[$tag], .advertise[$tag],
                 .wizard_roles[$tag], .wizard_upstreams[$tag])
             | .disabled_nodes -= [$tag]
+            | .config.routing.rules |= ((. // []) | map(
+                if (.inboundTag | type == "array" and index($tag) != null) then
+                    .inboundTag -= [$tag]
+                    | select(.inboundTag | length > 0)
+                else . end
+              ))
           elif $operation == "enable" then .disabled_nodes -= [$tag]
           elif (.disabled_nodes | index($tag)) == null then .disabled_nodes += [$tag]
           else . end
