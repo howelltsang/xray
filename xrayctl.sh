@@ -78,6 +78,11 @@ require_port() {
         die '无效端口，范围为 1–65535'
 }
 
+require_transport_path() {
+    [[ $1 == /* && $1 != *[[:space:][:cntrl:]]* ]] ||
+        die '传输路径必须以 / 开头且不能包含空白或控制字符'
+}
+
 uuid() {
     local value
     IFS= read -r value </proc/sys/kernel/random/uuid
@@ -911,7 +916,7 @@ require_managed() {
         uninstalled) die '检测到保留的卸载状态，请先迁移配置' ;;
         pending) die "检测到中断事务，但缺少管理状态文件：$STATE" ;;
         external) die "检测到现有 Xray 文件或服务，但缺少本工具的管理状态：$STATE。请先确认原有部署方式。" ;;
-        fresh) die '当前主机尚未部署 Xray。请在运行 systemd 的 Linux 主机上选择主菜单 9「配置向导」。' ;;
+        fresh) die '当前主机尚未部署 Xray。请在运行 systemd 的 Linux 主机上选择主菜单 9「部署向导」。' ;;
     esac
 }
 
@@ -2062,6 +2067,20 @@ def user_field:
     else error("不支持此协议的结构化用户管理，请使用 JSON 编辑") end;
 def user_name: .email // .user;
 def user_index($member): map(user_name == $member) | index(true);
+def stream_network:
+  (.method // .network // "raw" | ascii_downcase)
+  | if . == "websocket" then "ws" elif . == "splithttp" then "xhttp" else . end;
+def tls_server_name($host):
+  (first(.tlsSettings.serverName | strings | select(length > 0)) // $host)
+  | ltrimstr("[") | rtrimstr("]");
+def tls_alpn($network):
+  (.tlsSettings.alpn // [] | if type == "string" then split(",") else . end)
+  | if length > 0 then . elif $network == "ws" then ["http/1.1"]
+    elif $network == "grpc" then ["h2"] else [] end;
+def ws_host($fallback):
+  first((.wsSettings.host, (.wsSettings.headers // {} | with_entries(.key |= ascii_downcase) | .host),
+         .tlsSettings.serverName)
+    | strings | select(length > 0)) // $fallback;
 def member_portion($protocol; $member; $credential; $vision):
   if $protocol == "vless" or $protocol == "vmess" then
     {email: $member, id: $credential}
@@ -2087,10 +2106,14 @@ def advertised_uri($tag; $member; $reality_public; $mihomo):
   | if $mihomo and $protocol != "vless" then error("--mihomo 仅适用于 VLESS 节点") else . end
   | if $protocol == "vless" or $protocol == "trojan" then
       $node.streamSettings as $stream
-      | ($stream.network // "raw") as $network
-      | if $stream.security == "tls" then
-          {security: "tls", type: (if $network == "raw" then "tcp" else $network end), sni: $host}
-        elif $stream.security == "reality" and $protocol == "vless" and ($network | IN("raw", "tcp")) and
+      | ($stream | stream_network) as $network
+      | ($stream.security // "none" | ascii_downcase) as $security
+      | if $security == "tls" then
+          {security: "tls", type: (if $network == "raw" then "tcp" else $network end),
+           sni: ($stream | tls_server_name($host))}
+          | ($stream | tls_alpn($network) | join(",")) as $alpn
+          | if $alpn != "" then .alpn = $alpn else . end
+        elif $security == "reality" and $protocol == "vless" and ($network | IN("raw", "tcp")) and
              ($stream.realitySettings.mldsa65Seed // "") == "" and $reality_public != "" then
           {security: "reality", type: "tcp", fp: "chrome", pbk: $reality_public,
            sni: ($stream.realitySettings.serverNames[0] // error("REALITY 缺少 SNI")),
@@ -2098,16 +2121,18 @@ def advertised_uri($tag; $member; $reality_public; $mihomo):
         else error("此安全层请手动导出客户端配置") end
       | if $protocol == "vless" then .encryption = "none" else . end
       | if $user.flow then .flow = $user.flow else . end
-      | if $network == "ws" then .path = ($stream.wsSettings.path // "/")
+      | if $network == "ws" then
+          .path = ($stream.wsSettings.path // "/")
+          | .host = ($stream | ws_host($endpoint))
         elif $network == "xhttp" then
-          ($stream.xhttpSettings.host // "") as $http_host
-          | .path = ($stream.xhttpSettings.path // "/") | .mode = ($stream.xhttpSettings.mode // "auto")
-          | .host = (if $http_host == "" then $endpoint else $http_host end)
+          ($stream.xhttpSettings // $stream.splithttpSettings // {}) as $http
+          | .path = ($http.path // "/") | .mode = ($http.mode // "auto")
+          | .host = (first(($http.host, $stream.tlsSettings.serverName) | strings | select(length > 0)) // $endpoint)
         elif $network == "grpc" then
           .serviceName = ($stream.grpcSettings.serviceName | if type == "string" and length > 0 then .
                           else error("gRPC 缺少服务名，请使用客户端 JSON") end)
           | .mode = (if $stream.grpcSettings.multiMode then "multi" else "gun" end)
-          | .alpn = "h2"
+          | if ($stream.grpcSettings.authority // "") != "" then .authority = $stream.grpcSettings.authority else . end
         else . end
       | (to_entries | map((.key | @uri) + "=" + (.value | tostring | @uri)) | join("&")) as $query
       | ($endpoint + ":" + $port | if $mihomo then
@@ -2118,10 +2143,10 @@ def advertised_uri($tag; $member; $reality_public; $mihomo):
         $server + "?" + $query + "#" + (($tag + "-" + $member) | @uri)
     elif $protocol == "vmess" then
       $node.streamSettings as $stream
-      | ($stream.method // $stream.network // "raw" | ascii_downcase) as $network
+      | ($stream | stream_network) as $network
       | ($host | ltrimstr("[") | rtrimstr("]")) as $address
       | if ($stream.security // "none" | ascii_downcase) != "tls" or
-           ($network | IN("raw", "tcp", "ws", "websocket", "grpc") | not) or
+           ($network | IN("raw", "tcp", "ws", "grpc") | not) or
            ($stream.finalmask // {} | length > 0) or
            ($port | test("^[0-9]{1,5}\\z") | not) or ($port | tonumber | . < 1 or . > 65535) or
            ($user.id | type != "string" or (test("^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\\z") | not)) or
@@ -2129,19 +2154,16 @@ def advertised_uri($tag; $member; $reality_public; $mihomo):
         then error("此 VMess 配置请手动填写客户端参数") else . end
       | {v: "2", ps: ($tag + "-" + $member), add: $address, port: $port, id: $user.id,
          aid: "0", scy: "auto", net: $network, type: "none", host: "", path: "", tls: "tls",
-         sni: (first($stream.tlsSettings.serverName | strings | select(length > 0)) // $address),
-         alpn: (($stream.tlsSettings.alpn // []) | join(","))}
-      | if ($network | IN("ws", "websocket")) then
-          ($stream.wsSettings // {}) as $ws
-          | ($ws.headers // {} | with_entries(.key |= ascii_downcase)) as $headers
-          | .net = "ws" | .path = ($ws.path // "/")
-          | .host = (first(($ws.host, $headers.host) | strings | select(length > 0)) // $endpoint)
+         sni: ($stream | tls_server_name($address)),
+         alpn: ($stream | tls_alpn($network) | join(","))}
+      | if $network == "ws" then
+          .path = ($stream.wsSettings.path // "/")
+          | .host = ($stream | ws_host($endpoint))
         elif $network == "grpc" then
           .path = ($stream.grpcSettings.serviceName | if type == "string" and length > 0 then .
                      else error("gRPC 缺少服务名，请手动填写客户端参数") end)
           | .host = ($stream.grpcSettings.authority // "")
           | .type = (if $stream.grpcSettings.multiMode then "multi" else "gun" end)
-          | if .alpn == "" then .alpn = "h2" else . end
         elif (($stream.rawSettings // $stream.tcpSettings).header.type // "none") == "none" then
           .net = "tcp"
         else error("此 VMess TCP 伪装请手动填写客户端参数") end
@@ -2149,7 +2171,7 @@ def advertised_uri($tag; $member; $reality_public; $mihomo):
     elif $protocol == "shadowsocks" then
       $node.settings.method as $method
       | if (($method == "2022-blake3-aes-128-gcm" or $method == "2022-blake3-aes-256-gcm") and
-            ($node.streamSettings.network // "raw" | IN("raw", "tcp")) and
+            ($node.streamSettings | stream_network | IN("raw", "tcp")) and
             ($node.streamSettings.security // "none") == "none" and $user.address == null)
         then "ss://" + ($method | @uri) + ":" + (($node.settings.password + ":" + $user.password) | @uri) +
           "@" + $endpoint + ":" + $port + "#" + (($tag + "-" + $member) | @uri)
@@ -2158,7 +2180,7 @@ def advertised_uri($tag; $member; $reality_public; $mihomo):
       (if $protocol == "http" then "http"
        elif ($node.streamSettings.security // "none") == "none" then "socks5"
        elif $node.streamSettings.security == "tls" and
-            ($node.streamSettings.network // "raw" | IN("raw", "tcp")) then "socks5tls"
+            ($node.streamSettings | stream_network | IN("raw", "tcp")) then "socks5tls"
        else error("此 SOCKS 传输请手动导出客户端配置") end) + "://" +
       ($user.user | @uri) + ":" + ($user.pass | @uri) + "@" + $endpoint + ":" + $port
     else error("此协议未提供标准 URL 导出，请使用客户端 JSON") end;
@@ -3314,19 +3336,11 @@ node_configure() {
                 [[ ! ${options[--host]+set} ]] || usage_error '落地机 --host 仅适用于原生 WireGuard'
                 [[ -n ${options[--listen]-} && -n ${options[--source]-} ]] ||
                     usage_error 'Trojan 或 SOCKS5 落地机需要 --listen IP 和 --source IP/CIDR'
-                if [[ $socks_tls == true ]]; then
-                    [[ -n $cert && -n $domain ]] || usage_error 'SOCKS5 + TLS 落地机需要 --cert 和 --domain'
-                    deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
-                    require_tag "$cert"
-                    need openssl
-                    [[ -f $CONF_DIR/certs/$cert/privkey.pem ]] &&
-                        deployment_certificate_matches "$CONF_DIR/certs/$cert/fullchain.pem" "$domain" ||
-                        die '已导入的证书不匹配该域名、已过期或缺少私钥'
-                    protocol=socks
-                elif [[ ${options[--cert]+set} || ${options[--domain]+set} ]]; then
+                if [[ $socks_tls == true || ${options[--cert]+set} || ${options[--domain]+set} ]]; then
                     [[ -n $cert && -n $domain ]] || usage_error 'TLS 落地机需要同时指定 --cert 和 --domain'
-                    [[ $domain =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || die '无效域名'
-                    protocol=trojan
+                    require_deployment_certificate "$cert" "$domain" || return 1
+                    if [[ $socks_tls == true ]]; then protocol=socks
+                    else protocol=trojan; fi
                 else
                     protocol=socks
                     port=${options[--port]-1080}
@@ -3376,6 +3390,10 @@ node_configure() {
         elif [[ ${options[--service-name]+set} ]]; then
             die '--service-name 仅用于 gRPC 模板'
         fi
+        case "$transport" in
+            ws|xhttp) require_transport_path "$path" ;;
+            raw) [[ ! ${options[--path]+set} ]] || die '--path 仅用于 WebSocket 或 XHTTP 模板' ;;
+        esac
         case $protocol in
             shadowsocks)
                 [[ $transport == raw && $vision == false && -z $cert && -z $domain &&
@@ -3386,8 +3404,14 @@ node_configure() {
                 ss_key_arg=(--rawfile ss_server_key "$WORK/ss-server-key")
                 ;;
             socks|http)
-                if [[ $mode != exit && ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
-                    die '明文代理仅默认允许回环；私网或加密隧道地址需 --allow-cleartext'
+                if [[ $mode != exit ]]; then
+                    [[ $transport == raw && $vision == false && ! ${options[--cert]+set} &&
+                       ! ${options[--domain]+set} && ! ${options[--security]+set} ]] ||
+                        die 'SOCKS5 和 HTTP 客户端入站模板只支持原生明文代理'
+                    if [[ ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
+                        die '明文代理仅默认允许回环；私网或加密隧道地址需 --allow-cleartext'
+                    fi
+                    if [[ -z $host ]] && ip_is_loopback "$listen"; then host=$listen; fi
                 fi
                 ;;
             *)
@@ -3397,9 +3421,9 @@ node_configure() {
                 if [[ $vision == true && ($protocol != vless || $transport != raw) ]]; then
                     die 'Vision 模板仅允许 VLESS RAW'
                 fi
-                if [[ $security == tls ]]; then
+                if [[ $security == tls && $mode != exit ]]; then
                     [[ -n $cert && -n $domain ]] || die 'TLS 节点需要 --cert 证书名及 --domain'
-                    require_tag "$cert"
+                    require_deployment_certificate "$cert" "$domain" || return 1
                 fi
                 ;;
         esac
@@ -3409,7 +3433,8 @@ node_configure() {
               {network: $transport, security: "tls", tlsSettings: {
                 certificates: [{certificateFile: ($cert + "/fullchain.pem"),
                                 keyFile: ($cert + "/privkey.pem")}]
-              }};
+              }}
+              | if $host != $domain then .tlsSettings.serverName = $domain else . end;
             member_portion($protocol; $member; ($credential | rtrimstr("\n")); $vision) as $user
             | {listen: $listen, port: ($port | tonumber), protocol: $protocol}
             | if $protocol == "socks" then
@@ -3426,7 +3451,9 @@ node_configure() {
                     {network: "raw", security: "reality", realitySettings: $reality[0]}
                   else tls_stream end
                 | if $transport == "xhttp" then .streamSettings.xhttpSettings = {path: $path, mode: "auto"}
-                  elif $transport == "ws" then .streamSettings.wsSettings = {path: $path}
+                  elif $transport == "ws" then
+                    .streamSettings.wsSettings = {path: $path}
+                    | .streamSettings.tlsSettings.alpn = ["http/1.1"]
                   elif $transport == "grpc" then
                     .streamSettings.grpcSettings = {serviceName: $service_name}
                     | .streamSettings.tlsSettings.alpn = ["h2"]
@@ -3435,7 +3462,7 @@ node_configure() {
         ' -n --arg listen "$listen" --arg port "$port" --arg protocol "$protocol" \
             --arg member "$user" --rawfile credential "$WORK/credential" --argjson vision "$vision" --argjson socks_tls "$socks_tls" \
             --arg transport "$transport" --arg cert "$CONF_DIR/certs/$cert" --arg path "$path" \
-            --arg service_name "$service_name" --arg ss_method "$ss_method" "${ss_key_arg[@]}" \
+            --arg host "$host" --arg domain "$domain" --arg service_name "$service_name" --arg ss_method "$ss_method" "${ss_key_arg[@]}" \
             "${reality_arg[@]}" > "$WORK/node.json" || return 1
     fi
 
@@ -3481,11 +3508,14 @@ wizard_probe_config() {
     fi
     node_jq '
         def probe_stream($host; $public):
-          . as $stream | (.network // "raw") as $network
-          | (.security // "none") as $security
+          . as $stream | stream_network as $network
+          | (.security // "none" | ascii_downcase) as $security
           | if $security == "tls" then
-              {network: $network, security: "tls", tlsSettings: {serverName: $host, useSystemCA: true}}
-              | if $network == "grpc" then .tlsSettings.alpn = ["h2"] else . end
+              {network: $network, security: "tls", tlsSettings: {
+                serverName: ($stream | tls_server_name($host)),
+                useSystemCA: true}}
+              | ($stream | tls_alpn($network)) as $alpn
+              | if ($alpn | length) > 0 then .tlsSettings.alpn = $alpn else . end
             elif $security == "reality" and ($network | IN("raw", "tcp")) and $public != "" then
               {network: $network, security: "reality", realitySettings: {
                 serverName: ($stream.realitySettings.serverNames[0] // error("REALITY 缺少服务器名称")),
@@ -3493,13 +3523,15 @@ wizard_probe_config() {
             elif $security == "none" then {network: $network}
             else error("此安全层需要使用外部客户端测试") end
           | if $network == "ws" then
-              .wsSettings = {path: ($stream.wsSettings.path // "/"), host: ($stream.wsSettings.host // $host)}
+              .wsSettings = {path: ($stream.wsSettings.path // "/"), host: ($stream | ws_host($host))}
             elif $network == "grpc" then
               .grpcSettings = {serviceName: ($stream.grpcSettings.serviceName // error("gRPC 缺少服务名")),
-                               multiMode: ($stream.grpcSettings.multiMode // false)}
+                               multiMode: ($stream.grpcSettings.multiMode // false),
+                               authority: ($stream.grpcSettings.authority // "")}
             elif $network == "xhttp" then
-              .xhttpSettings = {path: ($stream.xhttpSettings.path // "/"), host: ($stream.xhttpSettings.host // $host),
-                                mode: ($stream.xhttpSettings.mode // "auto")}
+              ($stream.xhttpSettings // $stream.splithttpSettings // {}) as $http
+              | .xhttpSettings = {path: ($http.path // "/"), mode: ($http.mode // "auto"),
+                host: (first(($http.host, $stream.tlsSettings.serverName) | strings | select(length > 0)) // $host)}
             elif $network | IN("raw", "tcp") then .
             else error("此传输需要使用外部客户端测试") end;
         (.disabled_users[$tag] // []) as $disabled
@@ -3522,7 +3554,8 @@ wizard_probe_config() {
             else error("此 Shadowsocks 配置需要使用外部客户端测试") end
           else {servers: [$server + {users: [{user: $user.user, pass: $user.pass}]}]} end) as $settings
         | ($node.streamSettings // {})
-        | if .security == "tls" and $host == "" then error("请先填写 TLS 节点的连接域名") else . end
+        | if (.security // "none" | ascii_downcase) == "tls" and tls_server_name($host) == ""
+          then error("请先填写 TLS 节点的连接域名") else . end
         | {log: {loglevel: "info"},
            inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks",
                        settings: {auth: "password", accounts: [{user: "probe", pass: $password}]}}],
@@ -3863,16 +3896,44 @@ wizard_import_probe_receipt() {
     printf '联通正常。已验证线路机的实际转发测试。\n'
 }
 
+node_cleartext_needs_confirmation() {
+    local tag=$1 listen=$2 current
+    ip_is_loopback "$listen" && return 1
+    current=$(wireguard_jq "$WIZARD_STATUS_FILTERS"'
+        . as $state
+        | first(.config.inbounds[] | select(.tag == $tag and (.protocol | IN("socks", "http")) and
+                  (.streamSettings.security // "none" | ascii_downcase) == "none" and
+                  wizard_facts($state).route_kind != "exit") | .listen) // ""
+    ' -r --arg tag "$tag" "$STATE") || return 1
+    ip_is_loopback "$current"
+}
+
 node_edit() {
     local -a operands=()
     local -A options=()
-    local input host
-    parse_options '--json --host' '' "$@"
-    [[ ${#operands[@]} == 1 ]] || die '用法：edit TAG --json FILE 或 --host HOST'
+    local input host port listen path service_name
+    parse_options '--json --host --port --listen --path --service-name' '--allow-cleartext' "$@"
+    [[ ${#operands[@]} == 1 ]] || usage_error '用法：edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--path PATH] [--service-name NAME] [--allow-cleartext]'
     require_tag "${operands[0]}"
     input=${options[--json]-}
     host=${options[--host]-}
-    [[ -n $input || -n $host ]] || die '需要 --json 或 --host'
+    port=${options[--port]-}
+    listen=${options[--listen]-}
+    path=${options[--path]-}
+    service_name=${options[--service-name]-}
+    if [[ ${options[--port]+set} ]]; then require_port "$port"; fi
+    if [[ ${options[--listen]+set} ]]; then
+        require_ip "$listen"
+        if [[ -z $input && ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
+            recover_transactions || die '无法恢复中断事务'
+            if node_cleartext_needs_confirmation "${operands[0]}" "$listen"; then
+                die '将明文代理移出回环地址需确认使用可信网络，并指定 --allow-cleartext'
+            fi
+        fi
+    fi
+    if [[ ${options[--path]+set} ]]; then require_transport_path "$path"; fi
+    if [[ ${options[--service-name]+set} ]]; then require_tag "$service_name"; fi
+    [[ -n $input$host$port$listen$path$service_name ]] || die '请指定要修改的字段'
     if [[ -n $input ]]; then
         load_private_json "$input" > "$WORK/node.json"
     else
@@ -3889,30 +3950,46 @@ node_edit() {
                 | if (.wireguard_egress | length) == 0 then del(.wireguard_egress) else . end
               else . end
           else . end
+        | .config.inbounds[$index] |= (
+            if $port != "" then .port = ($port | tonumber) else . end
+            | if $listen != "" then .listen = $listen else . end
+            | (.streamSettings | stream_network) as $transport
+            | if $path == "" then .
+              elif $transport == "ws" then .streamSettings.wsSettings.path = $path
+              elif $transport == "xhttp" then
+                if .streamSettings.xhttpSettings != null or .streamSettings.splithttpSettings == null then
+                  .streamSettings.xhttpSettings.path = $path
+                else .streamSettings.splithttpSettings.path = $path end
+              else error("传输路径仅适用于 WebSocket 或 XHTTP") end
+            | if $service_name == "" then .
+              elif $transport == "grpc" then .streamSettings.grpcSettings.serviceName = $service_name
+              else error("服务名仅适用于 gRPC") end)
         | if $host != "" then .advertise[$tag] = $host else . end
-    ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host"
+    ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host" \
+        --arg port "$port" --arg listen "$listen" --arg path "$path" --arg service_name "$service_name"
+}
+
+node_tls_name() {
+    local tag=$1 host=${2:-}
+    node_jq '
+        (if $host == "" then .advertise[$tag] // "" else $host end) as $address
+        | node($tag).streamSettings | tls_server_name($address)
+    ' -r --arg tag "$tag" --arg host "$host" "$STATE"
 }
 
 wizard_check_node_tls() {
-    local tag=$1 host=$2 cert=$3 cert_dir chain public_key private_public
+    local tag=$1 host=$2 cert=$3 chain
+    if [[ -n $cert ]]; then
+        require_deployment_certificate "$cert" "$host"
+        return
+    fi
     deployment_domain_valid "$host" || die 'TLS 节点需要完整域名，请填写对外连接地址'
     need openssl
-    if [[ -n $cert ]]; then
-        require_tag "$cert"
-        cert_dir=$CONF_DIR/certs/$cert
-        chain=$cert_dir/fullchain.pem
-        [[ -r $chain && -r $cert_dir/privkey.pem ]] || die '找不到证书或私钥，请先导入证书'
-        deployment_certificate_matches "$chain" "$host" || die '证书已过期或不匹配该域名'
-        public_key=$(openssl x509 -in "$chain" -noout -pubkey) || return 1
-        private_public=$(openssl pkey -in "$cert_dir/privkey.pem" -passin pass: -pubout) || return 1
-        [[ $public_key == "$private_public" ]] || die '证书和私钥不匹配'
-    else
-        while IFS= read -r chain; do
-            if [[ -f $chain ]] && deployment_certificate_matches "$chain" "$host"; then return 0; fi
-        done < <(node_jq 'node($tag).streamSettings.tlsSettings.certificates[]? | .certificateFile // empty' -r \
-            --arg tag "$tag" "$STATE")
-        die '当前证书已过期或不匹配该域名，请同时选择匹配的证书'
-    fi
+    while IFS= read -r chain; do
+        if [[ -f $chain ]] && deployment_certificate_matches "$chain" "$host"; then return 0; fi
+    done < <(node_jq 'node($tag).streamSettings.tlsSettings.certificates[]? | .certificateFile // empty' -r \
+        --arg tag "$tag" "$STATE")
+    die '当前证书已过期或不匹配该域名，请同时选择匹配的证书'
 }
 
 wizard_configure_command() {
@@ -3944,8 +4021,8 @@ wizard_configure_command() {
             if [[ -n $cert || -n $host ]]; then
                 security=$(node_jq 'node($tag).streamSettings.security // "none"' -r --arg tag "$tag" "$STATE") || return 1
                 if [[ $security == tls ]]; then
-                    effective_host=$(node_jq '.advertise[$tag] // ""' -r --arg tag "$tag" "$STATE") || return 1
-                    wizard_check_node_tls "$tag" "${host:-$effective_host}" "$cert" || return 1
+                    effective_host=$(node_tls_name "$tag" "$host") || return 1
+                    wizard_check_node_tls "$tag" "$effective_host" "$cert" || return 1
                 elif [[ -n $cert ]]; then
                     die '证书仅适用于 TLS 节点'
                 fi
@@ -4080,9 +4157,12 @@ node_url() {
         reality_arg=(--rawfile reality_public "$WORK/reality-public")
     fi
     if [[ $operation == qr ]]; then
-        need qrencode
-        node_jq "$filter" -rj --arg tag "$tag" --arg member "$member" --argjson mihomo false "${reality_arg[@]}" "$STATE" |
-            qrencode -t ANSIUTF8
+        node_jq "$filter" -rj --arg tag "$tag" --arg member "$member" --argjson mihomo false "${reality_arg[@]}" "$STATE" > "$WORK/qr-link" || return 1
+        if ! command -v qrencode >/dev/null; then
+            require_root
+            install_dependency_packages qrencode >&2 || return 1
+        fi
+        qrencode -t ANSIUTF8 < "$WORK/qr-link"
     else
         if [[ ${options[--base64]+set} ]]; then filter+=' | @base64'; fi
         node_jq "$filter" -r --arg tag "$tag" --arg member "$member" --argjson mihomo "${options[--mihomo]-false}" \
@@ -4583,14 +4663,17 @@ HELP
 
 VLESS、Trojan、VMess TLS 需要 --cert NAME --domain DOMAIN。
 传输层用 --transport {raw|ws|grpc}，VLESS 另支持 xhttp。
-WS 和 XHTTP 可用 --path PATH，gRPC 可用 --service-name NAME（默认节点名）。
+WS 和 XHTTP 可用 --path PATH（以 / 开头），gRPC 可用 --service-name NAME（默认节点名）。
 --vision 适用于 VLESS RAW。REALITY 使用 --security reality --target TLS_DOMAIN[:PORT] --host HOST，自动启用 Vision。
 Shadowsocks 2022 使用 --protocol shadowsocks，自动生成服务器密钥和用户密钥。
-SOCKS5、HTTP 默认监听回环，在可信网络使用其他地址时需 --allow-cleartext。
+SOCKS5、HTTP 客户端入站模板只支持原生明文代理，默认监听回环。在可信网络使用其他地址时需 --allow-cleartext。
 监听地址默认 127.0.0.1，端口默认 443。可用 --host HOST 设置连接链接中的服务器地址。
 HELP
             ;;
-        edit) printf '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST]\n' ;;
+        edit)
+            printf '%s\n' '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--path PATH] [--service-name NAME] [--allow-cleartext]' \
+                '将明文 SOCKS5 或 HTTP 代理移出回环地址时，需用 --allow-cleartext 确认使用可信网络。'
+            ;;
         info) printf '用法：bash xrayctl.sh info TAG [--show-secret]\n' ;;
         delete|enable|disable) printf '用法：bash xrayctl.sh %s TAG\n' "$topic" ;;
         url)
@@ -5148,7 +5231,8 @@ menu_tls_transport() {
                 ;;
             2|4)
                 if [[ $transport != 4 || $protocol == vless ]]; then
-                    menu_read '传输路径 [/]：' path || return 1
+                    menu_read '传输路径（以 / 开头）[/]：' path || return 1
+                    (require_transport_path "${path:-/}") || continue
                     if [[ $transport == 2 ]]; then transport=ws; else transport=xhttp; fi
                     transport_options+=(--transport "$transport" --path "${path:-/}")
                     return 0
@@ -5250,7 +5334,7 @@ menu_empty_list() {
     fi
     if [[ $context == fresh || $subject == 节点 ]]; then
         deployment=yes
-        menu_item 9 配置向导
+        menu_item 9 部署向导
     fi
     menu_rule
     menu_item 0 返回
@@ -5997,11 +6081,7 @@ menu_node_action() {
                 "生成二维码|menu_node_action qr $tag" || [[ $? == 2 ]]
             ;;
         info) menu_execute '查看节点' info "$tag" ;;
-        edit)
-            menu_page "编辑节点 · $tag" '返回' --step \
-                "修改连接地址|menu_node_edit_field host $tag" \
-                "替换节点配置|menu_node_edit_field json $tag" || [[ $? == 2 ]]
-            ;;
+        edit) menu_node_edit "$tag" ;;
         delete) menu_wizard_change "删除节点 $tag。" delete "$tag" ;;
         url|qr)
             if menu_pick_link_user member "$tag"; then :; else [[ $? == 2 ]]; return; fi
@@ -6035,19 +6115,82 @@ menu_node_action() {
     esac
 }
 
-menu_node_edit_field() {
-    local field=$1 tag=$2 value prompt
-    case "$field" in
-        host) prompt='客户端可访问的 IP 或域名' ;;
-        json) prompt='节点 JSON 文件路径' ;;
+menu_node_edit() {
+    local tag=$1 details guide transport security
+    local -a items=(
+        "修改连接地址|menu_node_edit_field host $tag"
+        "修改监听地址|menu_node_edit_field listen $tag"
+        "修改端口|menu_node_edit_field port $tag"
+    )
+    details=$(node_jq '
+        (.advertise[$tag] // "") as $host
+        | node($tag)
+        | (.streamSettings | stream_network) as $transport
+        | (.streamSettings.security // "none") as $security
+        | $transport, $security,
+          "字段       │ 当前值",
+          "协议       │ \(.protocol)",
+          "传输       │ \($transport)",
+          "安全层     │ \($security)",
+          "连接地址   │ \(if $host == "" then "未设置" else $host end)",
+          "监听地址   │ \(.listen // "任意地址")",
+          "端口       │ \(.port)",
+          (if $transport == "ws" then "传输路径   │ \(.streamSettings.wsSettings.path // "/")"
+           elif $transport == "xhttp" then "传输路径   │ \((.streamSettings.xhttpSettings // .streamSettings.splithttpSettings).path // "/")"
+           elif $transport == "grpc" then "服务名     │ \(.streamSettings.grpcSettings.serviceName // "未设置")"
+           else empty end),
+          (if $security == "tls" then
+             "证书       │ \([.streamSettings.tlsSettings.certificates[]? |
+                             if .certificateFile then (.certificateFile | split("/") | .[-2] // .[-1])
+                             else "内嵌证书" end] | join(", ") | if . == "" then "未设置" else . end)"
+           else empty end)
+        | gsub("[[:cntrl:]]"; "?")
+    ' -r --arg tag "$tag" "$STATE") || return 1
+    transport=${details%%$'\n'*}
+    guide=${details#*$'\n'}
+    security=${guide%%$'\n'*}
+    guide=${guide#*$'\n'}
+    case "$transport" in
+        ws|xhttp) items+=("修改传输路径|menu_node_edit_field path $tag") ;;
+        grpc) items+=("修改 gRPC 服务名|menu_node_edit_field service-name $tag") ;;
     esac
+    if [[ $security == tls ]]; then items+=("更换 TLS 证书|menu_node_edit_field cert $tag"); fi
+    menu_page "编辑节点 · $tag" '返回' --step --guide "$guide" "${items[@]}" || [[ $? == 2 ]]
+}
+
+menu_node_edit_field() {
+    local field=$1 tag=$2 value prompt host answer
+    local -a edit_options=()
     menu_screen "编辑节点 · $tag"
-    if [[ $field == host ]]; then
-        menu_read_local_address "$prompt（留空取消）：" value connect || return 1
-    else
-        IFS= menu_read "$prompt（留空取消）：" value || return 1
-    fi
-    if [[ -n $value ]]; then menu_execute '编辑节点' edit "$tag" "--$field=$value"; fi
+    case "$field" in
+        host) menu_read_local_address '客户端可访问的 IP 或域名（留空取消）：' value connect || return 1 ;;
+        listen)
+            menu_read_local_address '新的监听 IP（留空取消）：' value listen || return 1
+            if [[ -n $value ]] && node_cleartext_needs_confirmation "$tag" "$value"; then
+                menu_confirm '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
+                [[ $answer == yes ]] || return 0
+                edit_options+=(--allow-cleartext)
+            fi
+            ;;
+        cert)
+            host=$(node_tls_name "$tag") || return 1
+            if menu_pick_certificate value "$host"; then
+                menu_execute '更换 TLS 证书' wizard node "$tag" "--cert=$value"
+            else
+                [[ $? == 2 ]]
+            fi
+            return
+            ;;
+        port|path|service-name)
+            case "$field" in
+                port) prompt='新端口 1–65535' ;;
+                path) prompt='新的传输路径，以 / 开头' ;;
+                service-name) prompt='新的 gRPC 服务名' ;;
+            esac
+            IFS= menu_read "$prompt（留空取消）：" value || return 1
+            ;;
+    esac
+    if [[ -n $value ]]; then menu_execute '编辑节点' edit "$tag" "--$field=$value" "${edit_options[@]}"; fi
 }
 
 menu_node_import() {
@@ -6060,7 +6203,7 @@ menu_node_import() {
 }
 
 menu_nodes() {
-    menu_page '节点' '返回' \
+    menu_page '节点管理' '返回' \
         '列出节点|menu_node_action list' \
         '导入节点 JSON|menu_node_import' \
         '查看节点|menu_node_action info' \
@@ -6069,7 +6212,8 @@ menu_nodes() {
         '禁用节点|menu_node_action disable' \
         '删除节点|menu_node_action delete' \
         '分享链接|menu_node_action url' \
-        '生成二维码|menu_node_action qr'
+        '生成二维码|menu_node_action qr' \
+        '添加节点|menu_wizard_role add'
 }
 
 menu_member_rows() {
@@ -6549,7 +6693,8 @@ deployment_write_upstream() {
         --arg user "$user" --rawfile password "$WORK/upstream-password" '
         if $protocol == "trojan" then
           {protocol: "trojan", settings: {address: $address, port: $port, password: $password},
-           streamSettings: {network: "raw", security: "tls", tlsSettings: {serverName: $address}}}
+           streamSettings: {network: "raw", security: "tls", tlsSettings: {
+             serverName: $address, useSystemCA: true}}}
         else
           {protocol: "socks", settings: {servers: [{address: $address, port: $port,
             users: [{user: $user, pass: $password}]}]}}
@@ -6590,6 +6735,19 @@ deployment_certificate_matches() {
     [[ -f $chain ]] && openssl x509 -in "$chain" -noout -checkend 0 >/dev/null &&
         match=$(LC_ALL=C openssl x509 -in "$chain" -noout -checkhost "$domain") &&
         [[ $match == *' does match certificate' ]]
+}
+
+require_deployment_certificate() {
+    local cert=$1 domain=$2 directory=$CONF_DIR/certs/$1 chain public_key private_public
+    deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
+    require_tag "$cert"
+    need openssl
+    chain=$directory/fullchain.pem
+    [[ -r $chain && -r $directory/privkey.pem ]] || die '找不到证书或私钥，请先导入证书'
+    deployment_certificate_matches "$chain" "$domain" || die '证书已过期或不匹配该域名'
+    public_key=$(openssl x509 -in "$chain" -noout -pubkey) || return 1
+    private_public=$(openssl pkey -in "$directory/privkey.pem" -passin pass: -pubout) || return 1
+    [[ $public_key == "$private_public" ]] || die '证书和私钥不匹配'
 }
 
 menu_certificate_rows() {
@@ -6729,7 +6887,7 @@ menu_deployed_connection() {
         printf 'VMess 客户端地址为 %s。用 bash xrayctl.sh info %s --show-secret 查看端口、UUID 和传输参数。\n' \
             "$host" "$name"
     else
-        printf '如需设置连接地址，请在 2 → 4 使用 --host。可在 2 → 8 为用户 default 重新导出链接。\n' >&2
+        printf '可在 2 → 4 修改连接地址，再从 2 → 8 为用户 default 重新导出链接。\n' >&2
     fi
 }
 
@@ -7523,7 +7681,7 @@ def wizard_facts($state):
   | ([try (user_field as $field | .settings[$field][] | user_name | select(type == "string" and (test("[[:cntrl:]]") | not)) |
            . as $name | select(($disabled_users | index($name)) == null)) catch empty]) as $users
   | {tag: $tag, role: $role, protocol: (.protocol // ""), listen: (.listen // "0.0.0.0"), port,
-     enabled: $enabled, transport: (.streamSettings.network // "raw"), security: (.streamSettings.security // "none"),
+     enabled: $enabled, transport: (.streamSettings | stream_network), security: (.streamSettings.security // "none" | ascii_downcase),
      host: ($state.advertise[$tag] // ""), user: (first($users[] | select(. == "default")) // $users[0] // ""),
      route: $route, route_kind: $actual_kind, route_scoped: ($first.inboundTag == [$tag]),
      upstream: (if $kind == "upstream" then $target.tag else "" end),
@@ -7662,7 +7820,7 @@ wizard_certificate_status() {
 }
 
 wizard_node_status() {
-    local tag=$1 node protocol listen port enabled security host certificate listener host_status=missing suggested=
+    local tag=$1 node protocol listen port enabled security host tls_name certificate listener host_status=missing suggested=
     local -a wizard_fields
     require_tag "$tag"
     node=$(wireguard_jq "$WIZARD_STATUS_FILTERS"'
@@ -7680,7 +7838,8 @@ wizard_node_status() {
         else host_status=invalid
         fi
     fi
-    certificate=$(wizard_certificate_status "$tag" "$security" "$host") || return 1
+    if [[ $security == tls ]]; then tls_name=$(node_tls_name "$tag") || return 1; fi
+    certificate=$(wizard_certificate_status "$tag" "$security" "${tls_name:-$host}") || return 1
     listener=$(wizard_listener_status "$protocol" "$listen" "$port" "$enabled") || return 1
     if declare -F wizard_upstream_tag >/dev/null; then
         suggested=$(wizard_upstream_tag "$tag") || return 1
@@ -8574,11 +8733,10 @@ menu_wizard_role() {
 }
 
 menu_deploy() {
-    menu_page '配置向导' '返回' --guide '选本机的用途。向导会检查当前配置并推荐下一步。' \
+    menu_page '部署向导' '返回' --guide '选本机的用途。向导会检查当前配置并推荐下一步。' \
         '独立节点|menu_wizard_role standalone' \
         '线路机|menu_wizard_role relay' \
-        '落地机|menu_wizard_role exit' \
-        '添加节点|menu_wizard_role add'
+        '落地机|menu_wizard_role exit'
 }
 
 menu_restore_terminal() {
@@ -8618,14 +8776,14 @@ interactive_menu() {
     fi
     menu_page "Xrayctl $VERSION" '退出' \
         'WireGuard 管理|menu_wireguard' \
-        '节点|menu_nodes' \
+        '节点管理|menu_nodes' \
         '出站与落地机|menu_outbounds' \
         '用户与流量管理|menu_users' \
         '配置与网络|menu_network' \
         '服务与日志|menu_service' \
         '内核安装、更新与备份|menu_maintenance' \
         '工具|menu_tools' \
-        '配置向导|menu_deploy' || true
+        '部署向导|menu_deploy' || true
     if [[ -n $menu_output ]]; then
         menu_restore_terminal
         trap - EXIT INT TERM HUP
