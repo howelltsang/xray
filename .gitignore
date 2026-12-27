@@ -20,7 +20,8 @@ AGENTS.md
 __pycache__/
 *.log
 *.bak
-/tests/
+/tests/*
+!/tests/menu-interaction.sh
 
 # Xray 本地配置、管理状态和备份
 /config.json

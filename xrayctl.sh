@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-VERSION=1.0.0
+VERSION=1.0.1
 PROJECT_SOURCE_URL=https://github.com/howelltsang/xray
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}")
 BASE=/var/lib/xrayctl
@@ -81,6 +81,19 @@ require_port() {
 require_transport_path() {
     [[ $1 == /* && $1 != *[[:space:][:cntrl:]]* ]] ||
         die '传输路径必须以 / 开头且不能包含空白或控制字符'
+}
+
+require_core_version() {
+    [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || die '必须指定 vX.Y.Z 格式的固定版本'
+}
+
+require_traffic_period() {
+    [[ -z $1 || $1 =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]] || usage_error '账期起始月份应为 YYYY-MM'
+}
+
+require_probe_url() {
+    [[ $1 =~ ^https?://[^/@?#[:space:]]+([/?#].*)?$ && ! $1 =~ [[:space:][:cntrl:]] ]] ||
+        usage_error '请输入有效的 HTTP 或 HTTPS 测试地址'
 }
 
 uuid() {
@@ -396,6 +409,39 @@ certificate_acme_sync() {
     return "$status"
 }
 
+certificate_email_valid() {
+    [[ $1 =~ ^[A-Za-z0-9][^[:space:][:cntrl:]@]*@[^[:space:][:cntrl:]@]+$ ]] &&
+        deployment_domain_valid "${1#*@}"
+}
+
+# Keep Certbot's diagnostics, then put the actionable summary on the result page.
+certificate_run_certbot() {
+    local task=$1 log=$WORK/certbot.log status reason
+    shift
+    if certbot "$@" > "$log" 2>&1; then
+        cat -- "$log"
+        return
+    else
+        status=$?
+    fi
+    cat -- "$log" >&2
+    if grep -Eiq 'rateLimited|too many (certificates|failed authorizations|requests)' "$log"; then
+        reason='已触发频率限制，请按 Certbot 提示的时间重试。'
+    elif grep -Eiq 'address already in use|could not bind|port 80 .*in use' "$log"; then
+        reason='无法监听 TCP 80，请检查端口占用。'
+    else
+        printf '%s\n' '请核对 DNS 的 A 记录是否指向本机公网 IPv4，如有 AAAA 记录也请检查本机 IPv6 是否可达。' \
+            '独立验证需要公网 TCP 80 可达且未被占用，请检查防火墙、安全组和端口转发。' >&2
+        if grep -Eiq 'DNS problem|NXDOMAIN|SERVFAIL|no valid (A|AAAA|IP) records|type:[[:space:]]*dns' "$log"; then
+            reason='DNS 解析失败，请更正记录并等待解析生效。'
+        else
+            reason='请检查 DNS 解析、TCP 80 和上方的报错。'
+        fi
+    fi
+    print_error "Certbot ${task}失败（退出码 $status）。$reason"
+    return "$status"
+}
+
 certificate_command() {
     local operation=${1:-} name base=$CONF_DIR/certs directory chain= key= path email
     local cert_names domain lineage
@@ -427,7 +473,8 @@ certificate_command() {
             (( ${#operands[@]} == 1 )) && [[ -n $email ]] ||
                 usage_error '用法：bash xrayctl.sh cert issue DOMAIN --email EMAIL [--name NAME]'
             domain=${operands[0]}
-            [[ $domain =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || die '无效域名'
+            deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
+            certificate_email_valid "$email" || die '请输入有效邮箱'
             need certbot
             if [[ ${options[--name]+set} ]]; then
                 name=${options[--name]}
@@ -444,8 +491,9 @@ certificate_command() {
                 fi
                 issue_args=(--config-dir "$CERTBOT_ROOT" --cert-name "$name" --keep-until-expiring)
             fi
-            certbot certonly --standalone --non-interactive --agree-tos --email "$email" -d "$domain" "${issue_args[@]}" || return 1
-            printf '%s\n' 'Certbot 签发检查完成。'
+            certificate_run_certbot "为 $domain 签发证书" certonly --standalone --non-interactive --agree-tos \
+                --email "$email" -d "$domain" "${issue_args[@]}" || return $?
+            printf 'Certbot 已为 %s 签发或复用有效证书。\n' "$domain"
             ;;
         track)
             (( $# == 1 )) || usage_error '用法：bash xrayctl.sh cert track DOMAIN'
@@ -1057,18 +1105,17 @@ certificate_renew() {
             usage_error '用法：bash xrayctl.sh cert renew [--dry-run]'
         need certbot
         if (( $# == 1 )); then
-            certbot renew --config-dir "$CERTBOT_ROOT" --dry-run
+            certificate_run_certbot '模拟续期' renew --config-dir "$CERTBOT_ROOT" --dry-run
             return
         fi
-        certbot renew --config-dir "$CERTBOT_ROOT" --non-interactive || result=1
+        certificate_run_certbot '续期' renew --config-dir "$CERTBOT_ROOT" --non-interactive || result=1
     else
         require_no_arguments 'cert auto-renew' "$@"
         targets=$("$BASH" "$SCRIPT_PATH" cert targets) || return 1
         [[ -n $targets ]] || return 0
         need certbot
         while IFS=$'\t' read -r lineage domain; do
-            if ! certbot renew --config-dir "$CERTBOT_ROOT" --non-interactive --cert-name "$lineage"; then
-                print_error "Certbot 检查或续期失败：$domain"
+            if ! certificate_run_certbot "为 $domain 续期" renew --config-dir "$CERTBOT_ROOT" --non-interactive --cert-name "$lineage"; then
                 result=1
             fi
         done <<< "$targets"
@@ -1390,7 +1437,7 @@ traffic_command() {
         member/2|member/3|node/2|node/3) subject=$2; require_tag "$subject"; period=${3-} ;;
         *) show_help traffic; usage_error '流量操作或参数无效' ;;
     esac
-    [[ -z $period || $period =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]] || usage_error '账期起始月份应为 YYYY-MM'
+    require_traffic_period "$period"
     if [[ $enabled == yes && $op != status && $op != billing-day ]]; then
         service_active && traffic_collect || print_error '当前采集不可用，显示上次保存的数据'
     fi
@@ -1659,8 +1706,7 @@ verify_core_bundle() {
     local arch name url zip official actual listing member bytes extracted
     local -a digests
 
-    [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-\.][A-Za-z0-9.]+)?$ ]] ||
-        die '必须指定 vX.Y.Z 格式的固定版本'
+    require_core_version "$version"
     if [[ -n $digest && ! $digest =~ ^[[:xdigit:]]{64}$ ]]; then
         die 'SHA256 必须为 64 位十六进制'
     fi
@@ -2097,7 +2143,7 @@ def advertised_uri($tag; $member; $reality_public; $mihomo):
        (($state.disabled_users[$tag] // []) | index($member)) != null
     then error("节点或用户已禁用") else . end
   | ($state.advertise[$tag] // error("先通过 edit --host 设置对外域名/IP")) as $host
-  | if ($host | length) == 0 or ($host | test("[/@?#[:space:]]"))
+  | if ($host | length) == 0 or ($host | test("[/@?#[:space:][:cntrl:]]"))
     then error("无效主机") else . end
   | (if ($host | contains(":")) and ($host | startswith("[") | not)
      then "[" + $host + "]" else $host end) as $endpoint
@@ -2341,7 +2387,7 @@ wireguard_host_valid() {
         groups=$(ipv6_groups "$host") || return 1
         [[ $groups == *[1-9A-Fa-f]* ]]
     else
-        [[ $host == *[A-Za-z]* ]] && deployment_domain_valid "$host"
+        deployment_domain_valid "$host"
     fi
 }
 
@@ -3666,8 +3712,7 @@ wizard_connection_probe() (
     local facts=$1 tag=$2 url=${3:-https://example.com/} directory client_pid= address port attempt result listeners
     local password status detail
     require_tag "$tag"
-    [[ $url =~ ^https?://[^/@?#[:space:]]+([/?#].*)?$ && ! $url =~ [[:space:][:cntrl:]] ]] ||
-        usage_error '请输入有效的 HTTP 或 HTTPS 测试地址'
+    require_probe_url "$url"
     need curl setpriv ss
     [[ -x $CORE ]] || die '未安装 Xray 内核'
     ensure_no_drift
@@ -4133,6 +4178,58 @@ reality_client_key() {
         -rj --arg tag "$tag" "$STATE" | x25519_public_key
 }
 
+qr_encode() {
+    # Keep credentials off the command line and exclude the terminating newline.
+    printf '%s' "$1" | qrencode -t ANSIUTF8 -m "$2"
+}
+
+qr_present() {
+    local link=$1 code=$2 rows cols height width link_width link_rows choice prompt
+    local mode=${3:-cli} view=link margin=4 compact
+    if [[ $mode == cli && ! -t 1 ]]; then
+        printf '%s\n%s\n' "$link" "$code"
+        return
+    fi
+    link_width=$(printf '%s' "$link" | LC_ALL=C.UTF-8 wc -L) || return 1
+    while :; do
+        read -r rows cols < <(stty size 2>/dev/null) || true
+        [[ $rows =~ ^[1-9][0-9]*$ ]] || rows=24
+        [[ $cols =~ ^[1-9][0-9]*$ ]] || cols=80
+        link_rows=$(((link_width + cols - 1) / cols))
+        # One terminal row holds two rows of modules. Never wrap or page the symbol.
+        read -r height width < <(printf '%s\n' "$code" | sed -E $'s/\x1b\\[[0-9;]*m//g' | LC_ALL=C.UTF-8 wc -lL) || return 1
+        # Odd margins in ANSIUTF8 can drop the white strip at the top on dark terminals.
+        if (( margin > 2 && (width > cols || height + link_rows + 1 > rows) )); then
+            margin=2
+            if compact=$(qr_encode "$link" "$margin" 2>/dev/null) && [[ -n $compact ]]; then
+                code=$compact
+                continue
+            fi
+        fi
+        menu_clear_screen
+        prompt='[0] 返回  [r] 刷新'
+        if (( width > cols || height + 1 > rows )); then
+            printf '%s\n' "$link"
+            printf '二维码至少需要 %d 列 × %d 行，请放大终端或缩小字体。\n' "$width" "$((height + 1))"
+        elif [[ $mode == cli ]] || (( height + link_rows + 1 <= rows )); then
+            printf '%s\n%s\n' "$link" "$code"
+        elif [[ $view == link ]]; then
+            printf '%s\n' "$link"
+            prompt='[1] 查看二维码  [0] 返回'
+        else
+            printf '%s\n' "$code"
+            prompt='[1] 查看链接  [0] 返回'
+        fi
+        [[ $mode == menu ]] || return 0
+        menu_read "$prompt" choice || return 1
+        case "$choice" in
+            1|１) if [[ $view == link ]]; then view=qr; else view='link'; fi ;;
+            r|R) code=$2 margin=4 ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
 node_url() {
     local operation=$1
     shift
@@ -4157,12 +4254,23 @@ node_url() {
         reality_arg=(--rawfile reality_public "$WORK/reality-public")
     fi
     if [[ $operation == qr ]]; then
-        node_jq "$filter" -rj --arg tag "$tag" --arg member "$member" --argjson mihomo false "${reality_arg[@]}" "$STATE" > "$WORK/qr-link" || return 1
+        local link code
+        link=$(node_jq "$filter" -rj --arg tag "$tag" --arg member "$member" --argjson mihomo false "${reality_arg[@]}" "$STATE") || return 1
+        [[ -n $link && $link != *[[:cntrl:]]* ]] || die '未生成有效的分享链接'
         if ! command -v qrencode >/dev/null; then
             require_root
-            install_dependency_packages qrencode >&2 || return 1
+            if ! (install_dependency_packages qrencode) </dev/null > "$WORK/qr-install.log" 2>&1; then
+                printf '%s\n' "$link"
+                tail -n 5 -- "$WORK/qr-install.log" >&2
+                die '安装 qrencode 失败，可先复制标准分享链接。'
+            fi
         fi
-        qrencode -t ANSIUTF8 < "$WORK/qr-link"
+        if ! code=$(qr_encode "$link" 4) || [[ -z $code ]]; then
+            printf '%s\n' "$link"
+            die '生成二维码失败，可先复制标准分享链接。'
+        fi
+        # Measure the output terminal even with redirected standard input.
+        qr_present "$link" "$code" <&1
     else
         if [[ ${options[--base64]+set} ]]; then filter+=' | @base64'; fi
         node_jq "$filter" -r --arg tag "$tag" --arg member "$member" --argjson mihomo "${options[--mihomo]-false}" \
@@ -4556,7 +4664,8 @@ show_help() {
   内核部署     install update uninstall
   角色与向导   init wizard
   节点与用户   add list info edit delete enable disable user url qr member traffic
-  配置与网络   outbound route dns config cert firewall wireguard ipv6
+  配置与网络   outbound route dns config firewall wireguard ipv6
+  证书与 Certbot  cert
   服务与日志   start stop restart status test log
   备份与恢复   backup backups restore rollback
   诊断与工具   doctor version port uuid key core
@@ -4682,7 +4791,7 @@ HELP
                 '--mihomo 用于 VLESS，保留 vless://，将服务器地址和端口做 Base64 编码。' \
                 '--base64 将整条标准分享链接编码为 Base64 文本。'
             ;;
-        qr) printf '用法：bash xrayctl.sh qr TAG USER\n' ;;
+        qr) printf '%s\n' '用法：bash xrayctl.sh qr TAG USER' '同时输出标准分享链接和二维码。' ;;
         user)
             printf '%s\n' '用法：bash xrayctl.sh user list [TAG]' \
                 '用法：bash xrayctl.sh user {add|delete|enable|disable} TAG USER' \
@@ -4727,6 +4836,8 @@ HELP
                 '用法：bash xrayctl.sh cert renew [--dry-run]' \
                 '用法：bash xrayctl.sh cert sync' \
                 '用法：bash xrayctl.sh cert track DOMAIN' \
+                'issue 使用 Certbot 独立验证，请将域名解析到本机并预留公网 TCP 80。' \
+                '数字菜单 6 → 3 可签发、导入证书，并为使用中的证书启用自动续期。' \
                 'renew 检查 Certbot 续期并同步自动管理的证书。sync 直接应用 Certbot 已续期的证书。' \
                 'track 按域名导入并接管一键部署签发的 Certbot 证书。'
             ;;
@@ -4959,18 +5070,76 @@ menu_item() {
 }
 
 menu_read() {
-    local label_text=$1 output_color= reset_color=
+    local label_text=$1 remember=no
+    local -a editing=()
     shift
-    if terminal_color_enabled 2; then
-        output_color=${menu_accent:-}
-        reset_color=${menu_reset:-}
+    if [[ $1 == --remember ]]; then remember=yes; shift; fi
+    if [[ -t 0 ]]; then
+        editing=(-e)
+        if terminal_color_enabled 2 && [[ -n ${menu_accent:-} ]]; then
+            # Mark colour escapes as zero-width so Readline can position the cursor.
+            label_text=$'\001'"$menu_accent"$'\002'"$label_text"$'\001'"$menu_reset"$'\002'
+        fi
     fi
-    read -r -p "${output_color}${label_text}${reset_color} " "$@"
+    if ! read -r "${editing[@]}" -p "$label_text " "$@"; then
+        menu_eof=yes
+        return 1
+    fi
+    # Only explicitly marked settings enter this process's Readline history.
+    if [[ -t 0 && $remember == yes && $# == 1 && -n ${!1} && ${!1} != *://* && ${!1} != *[[:cntrl:]]* ]]; then
+        history -s -- "${!1}" || true
+    fi
 }
 
 menu_confirm() {
     local menu_accent=${menu_warn:-}
-    menu_read "$@"
+    local -n confirmed=$2
+    while menu_read "$@"; do
+        case ${confirmed,,} in
+            yes) confirmed=yes; return 0 ;;
+            ''|n|no|0) confirmed=no; return 0 ;;
+            *) print_error '请输入 yes 确认，或按 Enter 取消。' ;;
+        esac
+    done
+    return 1
+}
+
+# CLI validators can exit. Isolate them so an invalid answer only repeats its field.
+menu_validate_field() (
+    case "$1" in
+        port) require_port "$2" ;;
+        tag|service-name) require_tag "$2" ;;
+        path) require_transport_path "$2" ;;
+        target) reality_target_port "$2" >/dev/null ;;
+        domain) deployment_domain_valid "$2" || die '请输入完整的 TLS 域名' ;;
+        email) certificate_email_valid "$2" || die '请输入有效邮箱' ;;
+        version) require_core_version "$2" ;;
+        period) require_traffic_period "$2" ;;
+        probe) require_probe_url "$2" ;;
+        json) load_private_json "$2" >/dev/null ;;
+        listen) require_ip "$2" ;;
+        connect|advertise)
+            [[ $1 == advertise && $2 == localhost ]] || wireguard_host_valid "$2" || die '请输入有效的 IP 或域名'
+            ;;
+        tunnel)
+            require_ip "$2"
+            if [[ $2 == *%* ]] || ! private_network_prefix "$2" >/dev/null; then die '请填写加密隧道的私网 IP'; fi
+            ;;
+        wireguard) wireguard_host_valid "$2" || die '请输入有效的落地机 IP 或域名' ;;
+        *) die "未知输入类型：$1" ;;
+    esac
+)
+
+# A blank value without a default is returned to the caller (cancel or optional).
+menu_read_field() {
+    local -n field_value=$1
+    local field_prompt=$2 kind=$3 fallback=${4:-}
+    while menu_read "$field_prompt" --remember field_value; do
+        if [[ ${5:-} == zero && $field_value == 0 ]]; then field_value=; return 0; fi
+        field_value=${field_value:-$fallback}
+        if [[ -z $field_value ]] || menu_validate_field "$kind" "$field_value"; then return 0; fi
+    done
+    return 1
 }
 
 IFS= read -r -d '' MENU_PICK_FILTER <<'JQ' || true
@@ -4993,11 +5162,19 @@ menu_read_new_tag() {
             | menu_next_tag($base)
         ' -r --arg collection "$collection" --arg base "$suggested" "$STATE") || return 1
     fi
-    while menu_read "$prompt [$suggested]：" entered; do
+    while menu_read "$prompt [$suggested]（0 返回）：" --remember entered; do
         [[ $entered != 0 ]] || return 2
         entered=${entered:-$suggested}
-        if (require_tag "$entered"); then new_tag_value=$entered; return 0; fi
-        [[ $collection == users ]] || return 1
+        (require_tag "$entered") || continue
+        if [[ $collection != users && -f $STATE ]] && jq -e --arg name "$entered" --arg collection "$collection" '
+            if $collection == "members" then .members[$name] != null
+            else any(.config[$collection][]; .tag == $name) end
+        ' "$STATE" >/dev/null; then
+            print_error "${prompt}已存在，请换一个名称。"
+            continue
+        fi
+        new_tag_value=$entered
+        return 0
     done
     return 1
 }
@@ -5047,7 +5224,7 @@ menu_pick_footer() {
 menu_pick_page() {
     local -n picked_value=$1
     local title=$2 empty_message='没有可选择的项目。' guide= create= provider
-    local page_size offset=0 rows status choice index name detail notice= terminal_rows terminal_cols
+    local page_size offset=0 rows status choice index name detail notice='' terminal_rows terminal_cols inspect=''
     local menu_columns=80 reserved=5 path=${menu_path:-} previous following combined probe=中
     local -a entries=() footer_lines guide_lines=() fullwidth=(０ １ ２ ３ ４ ５ ６ ７ ８ ９)
     shift 2
@@ -5056,6 +5233,7 @@ menu_pick_page() {
             --empty) empty_message=$2; shift 2 ;;
             --guide) guide=$2; shift 2 ;;
             --create) create=$2; shift 2 ;;
+            --inspect) inspect=$2; shift 2 ;;
             *) break ;;
         esac
     done
@@ -5122,6 +5300,10 @@ menu_pick_page() {
                 index=$((10#$choice - 1))
                 if (( index < page_size && index < ${#entries[@]} )); then
                     picked_value=${entries[index]%%$'\t'*}
+                    if [[ -n $inspect ]]; then
+                        "$inspect" "$picked_value" || return 1
+                        continue
+                    fi
                     return 0
                 fi
                 ;;
@@ -5177,12 +5359,16 @@ menu_read_local_address() {
     local -n result_address=$2
     while :; do
         menu_text '[i] 查询并选择本机 IP，也可直接输入地址。' 0 ''
-        menu_read "$prompt" entered || return 1
+        menu_read "$prompt" --remember entered || return 1
         if [[ $entered != i && $entered != I ]]; then
+            if [[ -n $entered && ! ( $entered == 0 && ${4:-} == zero ) ]]; then
+                menu_validate_field "$purpose" "$entered" || continue
+            fi
             result_address=$entered
             return 0
         fi
         if menu_pick_local_ip selected "$purpose"; then
+            menu_validate_field "$purpose" "$selected" || continue
             printf '已选择本机 IP %s。\n' "$selected"
             result_address=$selected
             return 0
@@ -5224,26 +5410,29 @@ menu_tls_transport() {
         case "${transport:-1}" in
             1)
                 if [[ $protocol == vless ]]; then
-                    menu_read "启用 Vision？[默认 $default_vision]：" answer || return 1
-                    [[ ${answer:-$default_vision} != yes ]] || transport_options+=(--vision)
+                    while :; do
+                        menu_read "启用 Vision？[默认 $default_vision]：" answer || return 1
+                        answer=${answer:-$default_vision}
+                        case ${answer,,} in
+                            y|yes) transport_options+=(--vision); break ;;
+                            n|no) break ;;
+                            0) return 2 ;;
+                            *) print_error '请输入 yes 或 no。' ;;
+                        esac
+                    done
                 fi
                 return 0
                 ;;
             2|4)
                 if [[ $transport != 4 || $protocol == vless ]]; then
-                    menu_read '传输路径（以 / 开头）[/]：' path || return 1
-                    (require_transport_path "${path:-/}") || continue
+                    menu_read_field path '传输路径（以 / 开头）[/]：' path / || return 1
                     if [[ $transport == 2 ]]; then transport=ws; else transport=xhttp; fi
-                    transport_options+=(--transport "$transport" --path "${path:-/}")
+                    transport_options+=(--transport "$transport" --path "$path")
                     return 0
                 fi
                 ;;
             3)
-                menu_read 'gRPC 服务名 [节点名]：' service_name || return 1
-                if [[ -n $service_name ]] && ! (require_tag "$service_name"); then
-                    transport=
-                    continue
-                fi
+                menu_read_field service_name 'gRPC 服务名 [节点名]：' tag || return 1
                 transport_options+=(--transport grpc)
                 [[ -z $service_name ]] || transport_options+=(--service-name "$service_name")
                 return 0
@@ -5260,26 +5449,29 @@ menu_add_protocol() {
     local -a args transport_args=()
     menu_screen '节点设置'
     if menu_read_new_tag name '节点名' inbounds node1; then :; else [[ $? == 2 ]]; return; fi
-    menu_read '端口 [443]：' port || return 1
+    menu_read_field port '端口 [443]：' port 443 || return 1
     menu_read_local_address '监听地址 [127.0.0.1]：' address listen || return 1
     address=${address:-127.0.0.1}
-    args=(--protocol "$protocol" --port "${port:-443}" --listen "$address")
+    args=(--protocol "$protocol" --port "$port" --listen "$address")
     case "$protocol/$security" in
         vless/reality)
-            menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
-            menu_read_local_address '客户端连接的服务器域名或 IP：' host connect || return 1
+            menu_read_field target 'REALITY 目标 TLS 域名（可附端口，留空返回）：' target || return 1
+            [[ -n $target ]] || return 0
+            menu_read_local_address '客户端连接的服务器域名或 IP（留空返回）：' host connect || return 1
+            [[ -n $host ]] || return 0
             args+=(--security reality --target "$target" --host "$host")
             ;;
         shadowsocks/*)
-            menu_read_local_address '用于生成链接的服务器域名或 IP（可留空）：' host connect || return 1
+            menu_read_local_address '用于生成链接的服务器域名或 IP（可留空）：' host advertise || return 1
             [[ -z $host ]] || args+=(--host "$host")
             ;;
         socks/*|http/*)
             if ! ip_is_loopback "$address"; then
                 menu_confirm '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
-                [[ $answer != yes ]] || args+=(--allow-cleartext)
+                [[ $answer == yes ]] || return 0
+                args+=(--allow-cleartext)
             fi
-            menu_read_local_address '用于生成链接的地址（可留空）：' host connect || return 1
+            menu_read_local_address '用于生成链接的地址（可留空）：' host advertise || return 1
             if [[ -z $host ]] && ip_is_loopback "$address"; then host=$address; fi
             [[ -z $host ]] || args+=(--host "$host")
             ;;
@@ -5289,10 +5481,9 @@ menu_add_protocol() {
                 [[ $result == 2 ]]
                 return
             }
-            menu_read 'TLS 域名（留空返回）：' domain || return 1
+            menu_read_field domain 'TLS 域名（留空返回）：' domain || return 1
             [[ -n $domain ]] || return 0
-            deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
-            menu_pick_certificate cert "$domain" || {
+            menu_pick_certificate cert domain editable || {
                 result=$?
                 [[ $result == 2 ]]
                 return
@@ -5539,12 +5730,8 @@ menu_show_result() {
     local title=$1 status=$2 action=$3 term_rows term_cols available offset index used width height choice line
     local page=0 direction=1 first=0 start end previous next pair_tag=${5:-}
     local -a lines=() boundaries=(0)
-    if [[ $action == qr ]]; then
-        mapfile -t lines < "$menu_output"
-    else
-        mapfile -t lines < <(sed -E $'s/\x1b\\[[0-?]*[ -/]*[@-~]//g' "$menu_output" |
-            LC_ALL=C tr -d '\000-\010\013-\037\177')
-    fi
+    mapfile -t lines < <(sed -E $'s/\x1b\\[[0-?]*[ -/]*[@-~]//g' "$menu_output" |
+        LC_ALL=C tr -d '\000-\010\013-\037\177')
     rm -f -- "$menu_output"
     if [[ ${4:-} == last ]]; then
         direction=-1
@@ -5556,10 +5743,10 @@ menu_show_result() {
         if [[ ! $term_cols =~ ^[1-9][0-9]*$ ]]; then term_cols=80; fi
         available=$((term_rows > 8 ? term_rows - 7 : 1))
         menu_screen "$title"
-        if (( status )); then
+        if (( status )) && [[ $action != cert-issue ]]; then
             printf '%s执行失败（退出码 %d）%s\n\n' "$menu_bad" "$status" "$menu_reset"
             available=$((available > 2 ? available - 2 : 1))
-        elif (( ${#lines[@]} == 0 )); then
+        elif (( status == 0 && ${#lines[@]} == 0 )); then
             printf '%s操作完成%s\n\n' "$menu_ok" "$menu_reset"
         fi
         offset=${boundaries[page]}
@@ -5576,11 +5763,7 @@ menu_show_result() {
         if (( direction < 0 )); then index=$((index - 1)); fi
         for (( ; index >= first && index < ${#lines[@]}; index += direction )); do
             line=${lines[index]}
-            if [[ $action == qr ]]; then
-                width=$(printf '%s\n' "$line" | sed -E $'s/\x1b\\[[0-9;]*m//g' | wc -L)
-            else
-                width=$(printf '%s\n' "$line" | wc -L)
-            fi
+            width=$(printf '%s\n' "$line" | wc -L)
             height=$((width > 0 ? (width + term_cols - 1) / term_cols : 1))
             if (( used > 0 && used + height > available )); then break; fi
             used=$((used + height))
@@ -5596,11 +5779,13 @@ menu_show_result() {
         printf '\n  [0] 返回'
         if (( previous )); then printf '  [p] 上一页'; fi
         if (( next )); then printf '  [n] 下一页'; fi
+        if [[ $action == cert-issue ]]; then printf '  [e] 更正域名或邮箱后重试'; fi
         if [[ -n $pair_tag ]]; then printf '  [a] 登记线路机'; fi
         printf '\n'
         menu_read 'xrayctl>' choice || return 1
         case "$choice" in
             ''|0|00|０|q|exit|quit) return 0 ;;
+            e|E) if [[ $action == cert-issue ]]; then return 3; fi ;;
             a|A)
                 if [[ -n $pair_tag ]]; then
                     menu_pair_wireguard "$pair_tag"
@@ -5655,7 +5840,7 @@ menu_execute() {
             ;;
         wireguard/relay-link//2) next_step='可在部署落地机时填入此线路机配对链接。' ;;
         wireguard/relay-link/*/3) next_step='在落地机用 1 → 3 登记此线路机回传链接。' ;;
-        wizard/probe/*/3|wizard/probe/*/4|wizard/relay/*/5) result_page=last ;;
+        wizard/probe/*/3|wizard/probe/*/4|wizard/relay/*/5|cert/issue/*/*|cert/renew/*/*) result_page=last ;;
         wireguard/profile/*/4|wireguard/profile/*/5) next_step='在对应设备的 WireGuard 客户端填入这些参数，PrivateKey 使用该设备自己的私钥。' ;;
         wireguard/system/key/3) next_step='复制上面的系统 WireGuard 公钥，在落地机选 1 → 8 → 2。' ;;
         wireguard/system/listen/5|wireguard/system/listen/6)
@@ -5682,6 +5867,26 @@ menu_execute() {
             menu_empty_list "$list_subject" fresh
             return
         fi
+    fi
+    if [[ $action == qr && -t 1 ]]; then
+        menu_screen "$title"
+        printf '正在生成二维码…\n'
+        # The CLI emits the exact URI on line one and the intact symbol after it.
+        plain_output=$(
+            if [[ -n ${menu_output:-} ]]; then exec 2> "$menu_output"; fi
+            NO_COLOR=1 "$BASH" "$SCRIPT_PATH" "$@" </dev/null
+        ) || status=$?
+        if (( status == 0 )) && [[ ${plain_output%%$'\n'*} == *://* && $plain_output == *$'\n'* ]]; then
+            if [[ -n ${menu_output:-} ]]; then rm -f -- "$menu_output"; fi
+            qr_present "${plain_output%%$'\n'*}" "${plain_output#*$'\n'}" menu
+        elif [[ -n ${menu_output:-} ]]; then
+            if [[ -n $plain_output ]]; then printf '%s\n' "$plain_output" >> "$menu_output"; fi
+            menu_show_result "$title" "$status" qr last
+        else
+            printf '%s\n' "$plain_output"
+            menu_read '按 Enter 返回：' arg
+        fi
+        return
     fi
     if [[ -z ${menu_output:-} ]]; then
         if [[ -n $list_subject ]]; then
@@ -5788,16 +5993,30 @@ menu_pair_wireguard() {
     return 1
 }
 
-menu_run_input() {
-    local heading=$1 input=$2
-    shift 2
-    local -a menu_args
-    if ! menu_arguments "$input"; then
-        print_error '输入中的引号或转义符不完整。'
-        if [[ -n ${menu_output:-} ]]; then menu_read '按 Enter 返回菜单：' input || return 1; fi
-    elif (( $# + ${#menu_args[@]} )); then
-        menu_execute "$heading" "$@" "${menu_args[@]}"
-    fi
+menu_read_arguments() {
+    local prompt=$1 action=$2 input
+    while IFS= menu_read "$prompt（留空取消）：" --remember input; do
+        [[ $input =~ [^[:space:]] ]] || return 2
+        if [[ $action == *' --json' && -f $input ]]; then
+            menu_args=("$input")
+        elif ! menu_arguments "$input"; then
+            print_error '输入中的引号或转义符不完整。'
+            continue
+        fi
+        case $action in
+            port|'traffic month'|*' --json')
+                if (( ${#menu_args[@]} != 1 )); then print_error "请只输入一个$prompt。"; continue; fi
+                case $action in
+                    port) menu_validate_field port "${menu_args[0]}" || continue ;;
+                    'traffic month') menu_validate_field period "${menu_args[0]}" || continue ;;
+                    *) menu_validate_field json "${menu_args[0]}" || continue ;;
+                esac
+                ;;
+            *' --version') menu_validate_field version "${menu_args[0]}" || continue ;;
+        esac
+        return 0
+    done
+    return 1
 }
 
 menu_service_summary() {
@@ -5861,7 +6080,7 @@ menu_show_page() {
 
 # Entries specify the label, action, optional prompt, confirmation, and description.
 menu_page() {
-    local title=$1 back=$2 input choice digit index action label prompt confirm arguments answer notice= guide= step=no
+    local title=$1 back=$2 input choice digit index action label prompt confirm answer notice='' guide='' step=no
     local parent_path=${menu_path:-}
     local menu_path=${parent_path:+$parent_path / }$title
     shift 2
@@ -5873,7 +6092,7 @@ menu_page() {
         guide=$2
         shift 2
     fi
-    local -a items=("$@") command_args
+    local -a items=("$@") command_args menu_args
     local -a fullwidth=(０ １ ２ ３ ４ ５ ６ ７ ８ ９)
     while :; do
         menu_show_page "$title" "$back" "$parent_path" "$guide" "${items[@]}"
@@ -5897,27 +6116,28 @@ menu_page() {
                 IFS=' ' read -r -a command_args <<< "$action"
                 if [[ ${command_args[0]} == menu_* ]]; then
                     if ! "${command_args[@]}"; then
-                        [[ $step == yes ]] && menu_read '按 Enter 返回向导：' answer || return 1
+                        [[ ${menu_eof:-no} != yes ]] || return 1
+                        menu_read '按 Enter 返回：' answer || return 1
                     fi
                     if [[ $step == yes ]]; then return 0; fi
                     continue
                 fi
-                arguments=
                 if [[ -n $prompt || $confirm == yes ]]; then menu_screen "$label"; fi
                 if [[ -n $prompt ]]; then
-                    IFS= menu_read "$prompt（留空取消）：" arguments || return 1
-                    [[ $arguments =~ [^[:space:]] ]] || continue
+                    menu_read_arguments "$prompt" "$action" || { [[ $? == 2 ]] && continue; return 1; }
+                    command_args+=("${menu_args[@]}")
                 fi
                 if [[ $confirm == yes ]]; then
                     menu_confirm "确认执行「$label」？[yes/N]：" answer || return 1
                     [[ $answer == yes ]] || continue
                 fi
-                menu_run_input "$label" "$arguments" "${command_args[@]}" || return 1
+                menu_execute "$label" "${command_args[@]}" || return 1
                 if [[ $step == yes ]]; then return 0; fi
                 ;;
             [0-9]*) notice='请选择菜单中的数字。' ;;
             *)
-                menu_run_input '命令结果' "$input" || return 1
+                if ! menu_arguments "$input"; then notice='输入中的引号或转义符不完整。'; continue; fi
+                if (( ${#menu_args[@]} )); then menu_execute '命令结果' "${menu_args[@]}" || return 1; fi
                 if [[ $step == yes ]]; then return 0; fi
                 ;;
         esac
@@ -6163,7 +6383,7 @@ menu_node_edit_field() {
     local -a edit_options=()
     menu_screen "编辑节点 · $tag"
     case "$field" in
-        host) menu_read_local_address '客户端可访问的 IP 或域名（留空取消）：' value connect || return 1 ;;
+        host) menu_read_local_address '客户端可访问的 IP 或域名（留空取消）：' value advertise || return 1 ;;
         listen)
             menu_read_local_address '新的监听 IP（留空取消）：' value listen || return 1
             if [[ -n $value ]] && node_cleartext_needs_confirmation "$tag" "$value"; then
@@ -6174,7 +6394,7 @@ menu_node_edit_field() {
             ;;
         cert)
             host=$(node_tls_name "$tag") || return 1
-            if menu_pick_certificate value "$host"; then
+            if menu_pick_certificate value host; then
                 menu_execute '更换 TLS 证书' wizard node "$tag" "--cert=$value"
             else
                 [[ $? == 2 ]]
@@ -6187,7 +6407,7 @@ menu_node_edit_field() {
                 path) prompt='新的传输路径，以 / 开头' ;;
                 service-name) prompt='新的 gRPC 服务名' ;;
             esac
-            IFS= menu_read "$prompt（留空取消）：" value || return 1
+            IFS= menu_read_field value "$prompt（留空取消）：" "$field" || return 1
             ;;
     esac
     if [[ -n $value ]]; then menu_execute '编辑节点' edit "$tag" "--$field=$value" "${edit_options[@]}"; fi
@@ -6196,7 +6416,7 @@ menu_node_edit_field() {
 menu_node_import() {
     local tag file
     menu_screen '导入节点 JSON'
-    IFS= menu_read '节点 JSON 文件路径（留空取消）：' file || return 1
+    IFS= menu_read_field file '节点 JSON 文件路径（留空取消）：' json || return 1
     [[ -n $file ]] || return 0
     if menu_read_new_tag tag '节点名' inbounds node1; then :; else [[ $? == 2 ]]; return; fi
     menu_execute '导入节点 JSON' add "$tag" "--json=$file"
@@ -6284,8 +6504,13 @@ menu_member_action() {
                 if [[ $result == 3 ]]; then menu_member_action add; else [[ $result == 2 ]]; fi
             fi ;;
         report)
-            menu_read '账期起始月份 YYYY-MM（回车查看本期，0 返回）：' selected || return 1
-            if [[ $selected != 0 ]]; then menu_execute '成员流量' traffic member "$person" "$selected"; fi ;;
+            while menu_read '账期起始月份 YYYY-MM（回车查看本期，0 返回）：' --remember selected; do
+                [[ $selected != 0 ]] || return 0
+                (require_traffic_period "$selected") || continue
+                menu_execute '成员流量' traffic member "$person" "$selected"
+                return
+            done
+            return 1 ;;
         links|bind|unbind)
             if menu_pick_page selected "选择账号 · $person" --empty '没有可选账号。' menu_member_rows "$op" "$person"; then :
             else [[ $? == 2 ]]; return; fi
@@ -6323,7 +6548,7 @@ menu_traffic_billing_day() {
     current=$(traffic_billing_day) || return 1
     menu_screen '设置每月结算日'
     menu_text "当前每月 $current 日零点结算。短月份按当月最后一天结算。" 0 ''
-    while menu_read '新结算日（1–31，留空或 0 返回）：' day; do
+    while menu_read '新结算日（1–31，留空或 0 返回）：' --remember day; do
         [[ -n $day && $day != 0 ]] || return 0
         if [[ $day =~ ^(0?[1-9]|[12][0-9]|3[01])$ ]]; then
             menu_wizard_change "改为每月 $((10#$day)) 日零点结算。当前用量保留至下一个结算日，历史账期不变。" \
@@ -6417,7 +6642,7 @@ menu_manage_outbound() {
         edit) menu_configure_outbound edit "$title" "$selected_outbound" ;;
         replace)
             menu_screen "$title · $selected_outbound"
-            IFS= menu_read '落地出站 JSON 文件路径（留空返回）：' input || return 1
+            IFS= menu_read_field input '落地出站 JSON 文件路径（留空返回）：' json || return 1
             [[ -n $input ]] || return 0
             menu_execute "$title" outbound edit "$selected_outbound" --json "$input"
             ;;
@@ -6486,7 +6711,7 @@ menu_manage_route() {
             ;;
         edit)
             menu_screen "$title · 规则 $selected_rule"
-            IFS= menu_read 'JSON 文件路径（留空返回）：' file || return 1
+            IFS= menu_read_field file 'JSON 文件路径（留空返回）：' json || return 1
             [[ -n $file ]] || return 0
             args+=(--json "$file")
             ;;
@@ -6532,14 +6757,14 @@ menu_config() {
 }
 
 menu_certs() {
-    menu_page '证书' '返回' \
+    menu_page '证书与 Certbot' '返回' \
         '列出证书|menu_find_certificates' \
-        '导入证书|menu_import_certificate' \
-        '签发证书|cert issue|域名 --email EMAIL' \
+        '导入证书|menu_manage_certificate import' \
+        '使用 Certbot 签发新域名证书|menu_manage_certificate issue' \
         '检查 Certbot 续期并应用|cert renew' \
         '模拟 Certbot 续期|cert renew --dry-run' \
         '应用已续期的 Certbot 证书|cert sync' \
-        '接管一键部署签发的证书|cert track|TLS 域名'
+        '接管一键部署签发的证书|menu_manage_certificate track'
 }
 
 menu_firewall() {
@@ -6555,7 +6780,6 @@ menu_network() {
         '路由|menu_routes' \
         'DNS|menu_dns' \
         '配置|menu_config' \
-        '证书|menu_certs' \
         '防火墙|menu_firewall' \
         '本机 IPv6|menu_ipv6' \
         '查询本机 IP|menu_show_local_ips'
@@ -6642,12 +6866,13 @@ menu_tools() {
         '查看 Xray 内核版本|core version' \
         '查看 Xray 内核帮助|core help' \
         '生成 VLESS 加密配置|core vlessenc' \
-        '基础与诊断|menu_diagnostics'
+        '基础与诊断|menu_diagnostics' \
+        '服务与日志|menu_service'
 }
 
 deployment_domain_valid() {
     local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
-    [[ ${#1} -le 253 && $1 =~ ^$label(\.$label)+$ ]] && ! ipv4_valid "$1"
+    [[ ${#1} -le 253 && $1 == *[A-Za-z]* && $1 =~ ^$label(\.$label)+$ ]]
 }
 
 deployment_parse_link() {
@@ -6751,95 +6976,252 @@ require_deployment_certificate() {
 }
 
 menu_certificate_rows() {
-    local offset=$1 limit=$2 domain=$3 purpose=${4:-use}
+    local offset=$1 limit=$2 domain=${3:-}
     local chain directory alias metadata start expiry issuer serial key before after now field value cert_public key_public
-    need openssl
+    local subject names description
+    local -a fields=(-subject -enddate -ext subjectAltName)
+    if [[ -n $domain ]]; then fields=(-dates -issuer -serial -checkhost "$domain"); fi
     now=$(date +%s) || return 1
     for chain in "$CONF_DIR"/certs/*/fullchain.pem; do
         directory=${chain%/*}
         alias=${directory##*/}
         [[ $alias =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$ && -f $chain && -r $chain ]] || continue
         key=$directory/privkey.pem
-        if [[ $purpose == use && ! ( -f $key && -r $key ) ]]; then continue; fi
-        metadata=$(LC_ALL=C openssl x509 -in "$chain" -noout -dates -issuer -serial -checkhost "$domain" 2>/dev/null) || continue
-        [[ $metadata == *' does match certificate' ]] || continue
-        start= expiry= issuer= serial=
+        if [[ -z $domain && $offset -gt 0 ]]; then
+            offset=$((offset - 1))
+            continue
+        fi
+        if ! metadata=$(LC_ALL=C openssl x509 -in "$chain" -noout "${fields[@]}" 2>/dev/null); then
+            [[ -z $domain ]] || continue
+            metadata=
+        fi
+        start='' expiry='' issuer='' serial='' subject='' names=''
         while IFS='=' read -r field value; do
             case "$field" in
                 notBefore) start=$value ;;
                 notAfter) expiry=$value ;;
                 issuer) issuer=${value//[[:cntrl:]]/ } ;;
                 serial) serial=$value ;;
+                subject) subject=${value//[[:cntrl:]]/ } ;;
+                *DNS:*) names=${field//DNS:/}; names=${names#"${names%%[![:space:]]*}"} ;;
             esac
         done <<<"$metadata"
-        if [[ $purpose == use ]]; then
+        if [[ -n $domain ]]; then
+            [[ -f $key && -r $key && $metadata == *' does match certificate' ]] || continue
             before=$(LC_ALL=C date -d "$start" +%s 2>/dev/null) || continue
             after=$(LC_ALL=C date -d "$expiry" +%s 2>/dev/null) || continue
             (( before <= now && now < after )) || continue
             cert_public=$(openssl x509 -in "$chain" -noout -pubkey 2>/dev/null) || continue
             key_public=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) || continue
             [[ $cert_public == "$key_public" ]] || continue
+            if (( offset > 0 )); then
+                offset=$((offset - 1))
+                continue
+            fi
+            printf '%s\t%s · 到期 %s\t签发者 %s，序列号 %s\n' "$alias" "$domain" "$expiry" "$issuer" "$serial"
+        else
+            description="到期 ${expiry:-未知}"
+            if [[ -z $metadata ]]; then description='无法读取证书'
+            elif [[ ! -f $key || ! -r $key ]]; then description="缺少私钥 · $description"
+            elif after=$(LC_ALL=C date -d "$expiry" +%s 2>/dev/null) && (( now >= after )); then
+                description="已过期 · $expiry"
+            fi
+            printf '%s\t%s\t%s · %s\n' "$alias" "${names:-${subject:-$alias}}" "$alias" "$description"
         fi
-        if (( offset > 0 )); then
-            offset=$((offset - 1))
-            continue
-        fi
-        printf '%s\t%s · 到期 %s\t签发者 %s，序列号 %s\n' "$alias" "$domain" "$expiry" "$issuer" "$serial"
         limit=$((limit - 1))
         (( limit > 0 )) || break
     done
 }
 
 menu_pick_certificate() {
-    menu_pick_page "$1" "查找 TLS 证书 · $2" --empty '没有可用的证书覆盖该域名。' menu_certificate_rows "$2"
+    local -n cert_domain=$2
+    local result replacement
+    local -a cert_controls=()
+    if [[ ${3:-} == editable ]]; then cert_controls=(--create '更正域名'); fi
+    if ! (need openssl); then return 1; fi
+    while :; do
+        if [[ -n $cert_domain ]]; then
+            if menu_pick_page "$1" "查找 TLS 证书 · $cert_domain" "${cert_controls[@]}" \
+                --empty '没有可用的证书覆盖该域名。' menu_certificate_rows "$cert_domain"; then
+                return 0
+            else
+                result=$?
+                [[ $result == 3 ]] || return "$result"
+            fi
+        elif [[ ${3:-} != editable ]]; then
+            print_error '请先为节点设置 TLS 域名。'
+            return 1
+        fi
+        menu_read_field replacement 'TLS 域名（留空返回）：' domain || return 1
+        [[ -n $replacement ]] || return 2
+        cert_domain=$replacement
+    done
 }
 
 menu_find_certificates() {
-    local domain cert result answer details line
-    menu_screen '按域名查找证书'
-    while menu_read 'TLS 域名（留空返回）：' domain; do
-        [[ -n $domain ]] || return 0
-        if deployment_domain_valid "$domain"; then break; fi
-        print_error '请输入完整的 TLS 域名'
-    done
-    deployment_domain_valid "${domain:-}" || return 1
-    menu_pick_page cert "查找 TLS 证书 · $domain" --empty '没有证书覆盖该域名。' menu_certificate_rows "$domain" inspect || {
-        result=$?
-        [[ $result == 2 ]]
-        return
-    }
-    menu_screen "证书 · $domain"
-    details=$(LC_ALL=C openssl x509 -in "$CONF_DIR/certs/$cert/fullchain.pem" -noout -dates -subject -issuer -serial) || return 1
-    menu_wizard_row 名称 "$cert"
-    while IFS= read -r line; do
-        menu_text "${line//[[:cntrl:]]/ }" 0 ''
-    done <<<"$details"
-    menu_read '按 Enter 返回：' answer
-}
-
-menu_import_certificate() {
-    local domain chain key answer cert_name= status=0 output=${menu_output:-/dev/stdout}
-    menu_screen '导入证书'
-    menu_read 'TLS 域名（留空返回）：' domain || return 1
-    [[ -n $domain ]] || return 0
-    if ! deployment_domain_valid "$domain"; then
-        print_error '请输入完整的 TLS 域名'
+    local cert answer
+    if ! (require_root; need openssl); then
         menu_read '按 Enter 返回：' answer
         return
     fi
-    IFS= menu_read '证书链文件路径（留空返回）：' chain || return 1
-    [[ -n $chain ]] || return 0
-    IFS= menu_read '私钥文件路径（留空返回）：' key || return 1
-    [[ -n $key ]] || return 0
-    menu_confirm "导入覆盖 $domain 的证书？[yes/N]：" answer || return 1
+    menu_pick_page cert '列出证书' --empty '暂无已导入证书。可用 6 → 3 签发新证书。' \
+        --inspect menu_certificate_details menu_certificate_rows || [[ $? == 2 ]]
+}
+
+menu_certificate_details() {
+    local cert=$1 answer details status=0
+    details=$(LC_ALL=C openssl x509 -in "$CONF_DIR/certs/$cert/fullchain.pem" -noout \
+        -dates -subject -issuer -serial -ext subjectAltName 2>&1) || status=$?
+    if [[ -n ${menu_output:-} ]]; then
+        printf '%s\n' "$details" > "$menu_output"
+        menu_show_result "证书 · $cert" "$status" cert
+        return
+    fi
+    menu_screen "证书 · $cert"
+    printf '%s\n' "$details"
+    menu_read '按 Enter 返回：' answer
+}
+
+menu_read_certificate_choice() {
+    local -n certificate_choice=$1
+    while menu_read '证书 [1]：' certificate_choice; do
+        case $certificate_choice in
+            '') certificate_choice=1; return 0 ;;
+            0|1|2|3) return 0 ;;
+            *) print_error '请选择 1、2、3 或 0 返回。' ;;
+        esac
+    done
+    return 1
+}
+
+menu_read_certificate_email() {
+    menu_text '请将 DNS 的 A 记录和已配置的 AAAA 记录指向本机。签发和续期时，公网 TCP 80 须可达且未被占用。' 0 ''
+    menu_read_field "$1" "Let's Encrypt 联系邮箱（留空返回）：" email
+}
+
+menu_read_certificate_files() {
+    local -n import_domain=$1 chain_path=$2 key_path=$3
+    local cert_public key_public previous='' replacement
+    while :; do
+        IFS= menu_read '完整证书链文件路径（留空返回）：' --remember chain_path || return 1
+        [[ -n $chain_path ]] || return 2
+        if [[ -n $previous && $chain_path == a ]]; then
+            menu_read_field replacement 'TLS 域名（留空返回）：' domain || return 1
+            [[ -n $replacement ]] || return 2
+            import_domain=$replacement
+            chain_path=$previous
+        fi
+        previous=
+        if [[ ! -f $chain_path || ! -r $chain_path ]]; then
+            print_error '请输入可读取的证书链文件路径'
+        elif command -v openssl >/dev/null && ! deployment_certificate_matches "$chain_path" "$import_domain" 2>/dev/null; then
+            previous=$chain_path
+            print_error "证书无效、已过期或不匹配 $import_domain。可重新填写路径，或按 a 更正域名。"
+        else
+            break
+        fi
+    done
+    while :; do
+        IFS= menu_read '私钥文件路径（留空返回）：' --remember key_path || return 1
+        [[ -n $key_path ]] || return 2
+        if [[ ! -f $key_path || ! -r $key_path ]]; then
+            print_error '请输入可读取的私钥文件路径'
+        elif command -v openssl >/dev/null && {
+            ! cert_public=$(openssl x509 -in "$chain_path" -noout -pubkey 2>/dev/null) ||
+            ! key_public=$(openssl pkey -in "$key_path" -passin pass: -pubout 2>/dev/null) ||
+            [[ $cert_public != "$key_public" ]]
+        }; then
+            print_error '无法读取私钥或私钥与证书不匹配'
+        else
+            return 0
+        fi
+    done
+}
+
+# Certificate management and the node wizard use the same issuance and import path.
+menu_manage_certificate() {
+    local mode=$1 domain=${2:-} tag=${3:-} title question packages answer status=0
+    local cert_name='' email='' chain='' key='' output=${menu_output:-/dev/stdout}
+    local -a needed=()
+    case $mode in
+        issue) title='使用 Certbot 签发新域名证书' ;;
+        import) title='导入证书' ;;
+        track) title='接管一键部署签发的证书' ;;
+    esac
+    menu_screen "$title"
+    if [[ -z $domain ]]; then
+        menu_read_field domain 'TLS 域名（留空返回）：' domain || return 1
+        [[ -n $domain ]] || return 0
+    fi
+    case $mode in
+        issue)
+            menu_read_certificate_email email || return 1
+            [[ -n $email ]] || return 0
+            menu_text "继续即同意 Let's Encrypt 服务条款。证书将自动导入，节点使用后自动续期并应用。" 0 ''
+            question="为 $domain 签发证书"
+            ;;
+        import)
+            menu_read_certificate_files domain chain key || { [[ $? == 2 ]]; return; }
+            question="导入覆盖 $domain 的证书"
+            ;;
+        track) menu_execute "$title" cert track "$domain"; return ;;
+    esac
+    packages=$(deployment_packages "$mode" no) || return 1
+    if [[ -n $packages ]]; then
+        mapfile -t needed <<< "$packages"
+        printf '将安装缺少的软件包：%s\n' "${needed[*]}"
+    fi
+    if [[ -n $tag ]]; then question+="并应用到节点 $tag（Xray 可能短暂重启）"; fi
+    menu_confirm "$question？[yes/N]：" answer || return 1
     [[ $answer == yes ]] || return 0
+    printf '正在准备证书…\n'
     (
-        require_root
-        need openssl
-        deployment_prepare_certificate import "$domain" '' "$chain" "$key" >/dev/null || return 1
-        printf '证书已保存，可按域名 %s 查找。\n' "$domain"
-    ) > "$output" 2>&1 || status=$?
-    if [[ -n ${menu_output:-} ]]; then menu_show_result '证书导入结果' "$status" cert; fi
+        {
+            require_root
+            require_managed
+            if (( ${#needed[@]} )); then install_dependency_packages "${needed[@]}" || exit 1; fi
+        } </dev/null >> "$output" 2>&1
+        menu_prepare_certificate "$mode" domain email "$chain" "$key" || exit $?
+        {
+            printf '域名 %s 的证书已保存为 %s。可用 6 → 1 查看。\n' "$domain" "$cert_name"
+            if [[ -n $tag ]]; then
+                "$BASH" "$SCRIPT_PATH" wizard node "$tag" --host "$domain" --cert "$cert_name"
+            fi
+        } </dev/null >> "$output" 2>&1
+    ) || status=$?
+    if [[ -n ${menu_output:-} && -f $menu_output ]]; then menu_show_result "$title" "$status" cert last; fi
+}
+
+# Keep the rest of the deployment in memory when a syntactically valid name
+# fails ACME validation. Only an explicit confirmation starts another request.
+menu_prepare_certificate() {
+    local -n requested_domain=$2 contact=$3
+    local output=${menu_output:-/dev/stdout} status answer
+    while :; do
+        if deployment_prepare_certificate "$1" "$requested_domain" "$contact" "$4" "$5" </dev/null >> "$output" 2>&1; then
+            return 0
+        else
+            status=$?
+        fi
+        [[ $status == 2 && $1 == issue ]] || return 1
+        if [[ -n ${menu_output:-} ]]; then
+            if menu_show_result "Certbot 签发失败 · $requested_domain" 1 cert-issue last; then return 2
+            else [[ $? == 3 ]] || return 1; fi
+        elif [[ -t 0 ]]; then
+            menu_read '[e] 更正域名或邮箱后重试  [0] 返回：' answer || return 1
+            [[ $answer == e || $answer == E ]] || return 2
+        else
+            return 1
+        fi
+        menu_screen '重新申请证书'
+        menu_read_field requested_domain "TLS 域名 [$requested_domain]（0 返回）：" domain "$requested_domain" zero || return 1
+        [[ -n $requested_domain ]] || return 2
+        menu_read_field contact "联系邮箱 [$contact]（0 返回）：" email "$contact" zero || return 1
+        [[ -n $contact ]] || return 2
+        menu_confirm "为 $requested_domain 重新申请并继续？[yes/N]：" answer || return 1
+        [[ $answer == yes ]] || return 2
+        printf '正在重新申请证书…\n'
+    done
 }
 
 deployment_prepare_certificate() {
@@ -6853,8 +7235,11 @@ deployment_prepare_certificate() {
             ;;
         issue)
             lineage=$(certificate_acme_lineage "$domain") || die '无法生成证书名称'
-            "$BASH" "$SCRIPT_PATH" cert issue "$domain" --email "$email" --name "$lineage" || return 1
-            cert_name=$("$BASH" "$SCRIPT_PATH" cert track "$domain") || return 1
+            "$BASH" "$SCRIPT_PATH" cert issue "$domain" --email "$email" --name "$lineage" || return 2
+            cert_name=$("$BASH" "$SCRIPT_PATH" cert track "$domain") || {
+                print_error "Certbot 已完成签发检查，但导入或启用续期失败。请排查后从 6 → 7 接管 $domain 的证书。"
+                return 1
+            }
             return 0
             ;;
     esac
@@ -6925,11 +7310,43 @@ menu_exit_address_hint() {
     esac
 }
 
+menu_read_exit_link() {
+    local -n entered_link=$1
+    local upstream_password
+    while :; do
+        IFS= menu_read "落地机连接链接（输入不回显，留空$2）：" -s entered_link || return 1
+        printf '\n'
+        if [[ -z $entered_link ]]; then
+            upstream_protocol=
+            return 0
+        fi
+        # deployment_read_upstream accepts at most 1024 characters including the newline.
+        if (( ${#entered_link} > 1023 )) || [[ $entered_link == *[[:cntrl:]]* ]]; then
+            print_error '落地机连接链接过长或包含控制字符，请重新粘贴单行链接。'
+            continue
+        fi
+        if [[ $entered_link == wireguard://* ]]; then
+            if wireguard_parse_invite "$entered_link"; then
+                wireguard_pending=yes
+            elif wireguard_parse_link "$entered_link"; then
+                (wireguard_require_relay_key "$wireguard_relay_key") || continue
+            else
+                print_error '无效的 WireGuard 落地机配对链接'
+                continue
+            fi
+            upstream_protocol=wireguard
+            return 0
+        fi
+        if deployment_parse_link "$entered_link"; then return 0; fi
+        print_error '无效的落地机连接链接，请重新粘贴完整链接。'
+    done
+}
+
 menu_deploy_role() (
     local role=$1 protocol=$2 security=${3:-tls} preset=${4:-} title default_name selection name port listen source= domain= version=
     local target host result
     local cert_mode=none cert_name= email= cert_chain= cert_key= answer packages install_needed=no exit_link= deferred_relay=no
-    local upstream_protocol= upstream_host= upstream_port= upstream_user= upstream_password=
+    local upstream_protocol='' upstream_host='' upstream_port='' upstream_user=''
     local wireguard_relay_key= wireguard_exit_key= wireguard_endpoint= wireguard_host= wireguard_slot=
     local pairing_link relay_link= wireguard_pending=no upstream_tag selected_outbound=
     local socks_listen_prompt='本机系统 VPN 的隧道 IP（留空返回）：' socks_source_prompt='允许连接的线路机来源 IP 或 CIDR：' socks_default= wg_sources=
@@ -6955,9 +7372,8 @@ menu_deploy_role() (
     deployment_preflight || return 1
     if [[ ! -e $STATE ]]; then
         install_needed=yes
-        menu_read 'Xray 内核固定版本 [v26.11.9]：' version || return 1
-        version=${version:-v26.11.9}
-        [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || die '请输入固定版本标签'
+        menu_read_field version 'Xray 内核固定版本 [v26.11.9]（0 返回）：' version v26.11.9 zero || return 1
+        [[ -n $version ]] || return 0
     fi
     if menu_read_new_tag name '节点名' inbounds "$default_name"; then :; else [[ $? == 2 ]]; return; fi
 
@@ -6975,37 +7391,21 @@ menu_deploy_role() (
     fi
     if [[ $role == relay && -z $selected_outbound ]]; then
         printf '%s\n' '粘贴落地机生成的连接链接。支持 SOCKS5 + TLS、Trojan + TLS、私网 SOCKS5 和 WireGuard。'
-        IFS= menu_read '落地机连接链接（输入不回显，留空稍后配置）：' -s exit_link || return 1
-        printf '\n'
-        if [[ $exit_link == wireguard://* ]]; then
-            if wireguard_parse_invite "$exit_link"; then
-                wireguard_pending=yes
-            elif wireguard_parse_link "$exit_link"; then
-                wireguard_require_relay_key "$wireguard_relay_key"
-            else
-                die '无效的 WireGuard 落地机配对链接'
-            fi
-            upstream_protocol=wireguard
-        elif [[ -n $exit_link ]]; then
-            deployment_parse_link "$exit_link" || die '无效的落地机连接链接'
-        else
-            deferred_relay=yes
-        fi
-        unset upstream_password
+        menu_read_exit_link exit_link 稍后配置 || return 1
+        if [[ -z $exit_link ]]; then deferred_relay=yes; fi
     fi
     if [[ $role == exit && $protocol == wireguard ]]; then
         listen=::
         menu_exit_address_hint wireguard
-        menu_read_local_address '线路机可访问的落地机 IP 或域名：' wireguard_host connect || return 1
-        wireguard_host_valid "$wireguard_host" || die '请输入有效的落地机 IP 或域名'
-        menu_read 'WireGuard UDP 端口 [51820]：' port || return 1
-        port=${port:-51820}
-        require_port "$port"
-        IFS= menu_read '线路机 WireGuard 配对链接（可留空）：' relay_link || return 1
-        if [[ -n $relay_link ]]; then
-            wireguard_relay_key=$(wireguard_parse_identity "$relay_link") ||
-                die '请提供线路机未绑定落地机的 WireGuard 配对链接'
-        fi
+        menu_read_local_address '线路机可访问的落地机 IP 或域名（留空返回）：' wireguard_host wireguard || return 1
+        [[ -n $wireguard_host ]] || return 0
+        menu_read_field port 'WireGuard UDP 端口 [51820]：' port 51820 || return 1
+        while :; do
+            IFS= menu_read '线路机 WireGuard 配对链接（可留空）：' relay_link || return 1
+            [[ -n $relay_link ]] || break
+            if wireguard_relay_key=$(wireguard_parse_identity "$relay_link"); then break; fi
+            print_error '请提供线路机未绑定落地机的 WireGuard 配对链接'
+        done
     elif [[ $role == exit ]]; then
         if [[ $protocol == socks ]]; then
             if [[ -f $SYSTEM_WG_CONFIG ]] && systemctl is-active --quiet "$SYSTEM_WG_SERVICE" &&
@@ -7030,50 +7430,49 @@ menu_deploy_role() (
             fi
         fi
         menu_exit_source_hint "$protocol"
-        menu_read "$socks_source_prompt" source || return 1
-        source=${source:-$wg_sources}
-        if [[ $protocol == trojan || $protocol == socks-tls ]]; then
-            case "$source" in
-                *:*) listen=:: ;;
-                *) listen=0.0.0.0 ;;
-            esac
-        fi
-        source=$(exit_allowed_source "$listen" "$source" "$protocol") || return 1
+        while :; do
+            menu_read "$socks_source_prompt" --remember source || return 1
+            source=${source:-$wg_sources}
+            [[ -n $source ]] || return 0
+            if [[ $protocol == trojan || $protocol == socks-tls ]]; then
+                case "$source" in
+                    *:*) listen=:: ;;
+                    *) listen=0.0.0.0 ;;
+                esac
+            fi
+            if source=$(exit_allowed_source "$listen" "$source" "$protocol"); then break; fi
+        done
     else
         case "$protocol" in
             socks|http) listen=127.0.0.1 ;;
             *)
                 menu_read_local_address '客户端入站监听地址 [0.0.0.0]：' listen listen || return 1
                 listen=${listen:-0.0.0.0}
-                require_ip "$listen"
                 ;;
         esac
     fi
 
     if [[ $protocol == vless && $security == reality ]]; then
-        menu_read '监听端口 [443]：' port || return 1
-        port=${port:-443}
-        menu_read 'REALITY 目标 TLS 域名（可附端口）：' target || return 1
-        reality_target_port "$target" >/dev/null || return 1
-        menu_read_local_address '客户端连接的服务器域名或 IP：' host connect || return 1
-        if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
+        menu_read_field port '监听端口 [443]：' port 443 || return 1
+        menu_read_field target 'REALITY 目标 TLS 域名（可附端口，留空返回）：' target || return 1
+        [[ -n $target ]] || return 0
+        menu_read_local_address '客户端连接的服务器域名或 IP（留空返回）：' host connect || return 1
+        [[ -n $host ]] || return 0
         node_args+=(--security reality --target "$target" --host "$host")
     elif [[ $protocol == shadowsocks ]]; then
-        menu_read '监听端口 [443]：' port || return 1
-        port=${port:-443}
+        menu_read_field port '监听端口 [443]：' port 443 || return 1
         if ip_is_loopback "$listen"; then
-            menu_read_local_address "客户端连接的服务器域名或 IP [$listen]：" host connect || return 1
+            menu_read_local_address "客户端连接的服务器域名或 IP [$listen]：" host advertise || return 1
             host=${host:-$listen}
         else
-            menu_read_local_address '客户端连接的服务器域名或 IP：' host connect || return 1
+            menu_read_local_address '客户端连接的服务器域名或 IP（留空返回）：' host advertise || return 1
+            [[ -n $host ]] || return 0
         fi
-        if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
         node_args+=(--host "$host")
     elif [[ $protocol == socks || $protocol == http ]]; then
         local default_port=1080
         if [[ $protocol == http ]]; then default_port=8080; fi
-        menu_read "监听端口 [$default_port]：" port || return 1
-        port=${port:-$default_port}
+        menu_read_field port "监听端口 [$default_port]：" port "$default_port" || return 1
         if [[ $role != exit ]]; then node_args+=(--host "$listen"); fi
     elif [[ $protocol != wireguard ]]; then
         if [[ $role != exit ]]; then
@@ -7084,45 +7483,39 @@ menu_deploy_role() (
             }
             node_args+=("${transport_args[@]}")
         fi
-        menu_read 'TLS 监听端口 [443]：' port || return 1
-        port=${port:-443}
+        menu_read_field port 'TLS 监听端口 [443]：' port 443 || return 1
         if [[ $role == exit ]]; then menu_exit_address_hint tls; fi
-        menu_read 'TLS 域名：' domain || return 1
-        deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
-        menu_screen 'TLS 证书'
-        menu_item 1 '自动签发和续期'
-        menu_item 2 '导入文件'
-        menu_item 3 '使用已导入证书'
-        printf '\n'
-        menu_read '证书 [1]：' selection || return 1
-        case "${selection:-1}" in
-            1)
-                cert_mode=issue
-                printf '%s\n' '使用 Certbot 签发和续期 Let’s Encrypt 证书，续期后自动应用到 Xray。' \
-                    '域名须解析到本机。签发和续期时，公网 TCP 80 须可达且可供 Certbot 使用。'
-                menu_read 'Let’s Encrypt 联系邮箱：' email || return 1
-                [[ $email =~ ^[A-Za-z0-9][^[:space:]@]*@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die '请输入有效邮箱'
-                ;;
-            2)
-                cert_mode=import
-                IFS= menu_read '完整证书链文件路径：' cert_chain || return 1
-                IFS= menu_read '私钥文件路径：' cert_key || return 1
-                [[ -f $cert_chain && -r $cert_chain && -f $cert_key && -r $cert_key ]] || die '请输入可读取的证书链和私钥文件'
-                ;;
-            3)
-                cert_mode=reuse
-                menu_pick_certificate cert_name "$domain" || {
-                    result=$?
-                    [[ $result == 2 ]]
-                    return
-                }
-                ;;
-            *) die '请选择 1、2 或 3' ;;
-        esac
-    fi
-    require_port "$port"
-    if [[ $cert_mode == issue && $port =~ ^0*80$ ]]; then
-        die '自动签发和续期需要预留 TCP 80，请为 TLS 节点选择其他端口'
+        menu_read_field domain 'TLS 域名（留空返回）：' domain || return 1
+        [[ -n $domain ]] || return 0
+        while :; do
+            menu_screen "TLS 证书 · $domain"
+            menu_item 1 '自动签发和续期'
+            menu_item 2 '导入文件'
+            menu_item 3 '使用已导入证书'
+            menu_item 0 返回
+            menu_read_certificate_choice selection || return 1
+            case $selection in
+                1)
+                    cert_mode=issue
+                    while [[ $port =~ ^0*80$ ]]; do
+                        print_error '自动签发和续期需要预留 TCP 80，请为 TLS 节点选择其他端口'
+                        menu_read_field port 'TLS 监听端口 [443]：' port 443 || return 1
+                    done
+                    menu_read_certificate_email email || return 1
+                    [[ -n $email ]] || continue
+                    ;;
+                2)
+                    cert_mode=import
+                    menu_read_certificate_files domain cert_chain cert_key || { [[ $? == 2 ]] && continue; return 1; }
+                    ;;
+                3)
+                    cert_mode=reuse
+                    menu_pick_certificate cert_name domain editable || { [[ $? == 2 ]] && continue; return 1; }
+                    ;;
+                0) return 0 ;;
+            esac
+            break
+        done
     fi
 
     menu_screen '部署预览'
@@ -7171,18 +7564,20 @@ menu_deploy_role() (
     if [[ -n ${menu_output:-} ]]; then
         menu_screen '正在部署'
         printf '正在安装或配置 Xray，完成后将显示结果。\n'
-        exec </dev/null > "$menu_output" 2>&1
     fi
-    if (( ${#package_list[@]} )); then
-        install_dependency_packages "${package_list[@]}" || return 1
-    fi
-    deployment_preflight || return 1
-    if [[ ! -e $STATE ]]; then
-        "$BASH" "$SCRIPT_PATH" install --version "$version" || return 1
-    fi
+    {
+        if (( ${#package_list[@]} )); then
+            install_dependency_packages "${package_list[@]}" || return 1
+        fi
+        deployment_preflight || return 1
+        if [[ ! -e $STATE ]]; then
+            "$BASH" "$SCRIPT_PATH" install --version "$version" || return 1
+        fi
+    } </dev/null >> "${menu_output:-/dev/stdout}" 2>&1
     if [[ $cert_mode != none ]]; then
-        deployment_prepare_certificate "$cert_mode" "$domain" "$email" "$cert_chain" "$cert_key" || return 1
+        menu_prepare_certificate "$cert_mode" domain email "$cert_chain" "$cert_key" || { [[ $? == 2 ]]; return; }
     fi
+    if [[ -n ${menu_output:-} ]]; then exec </dev/null >> "$menu_output" 2>&1; fi
     if [[ $deferred_relay == no && -z $selected_outbound ]] && initial_configuration; then
         args=(init "$role" "$name")
         if ! service_active; then "$BASH" "$SCRIPT_PATH" start || return 1; fi
@@ -7440,7 +7835,7 @@ menu_wireguard_export_selected() {
     esac
     menu_screen "$title"
     menu_exit_address_hint wireguard
-    menu_read_local_address "线路机可访问的落地机 IP 或域名${saved_host:+ [$saved_host]}（0 返回）：" host connect || return 1
+    menu_read_local_address "线路机可访问的落地机 IP 或域名${saved_host:+ [$saved_host]}（0 返回）：" host wireguard zero || return 1
     [[ $host != 0 ]] || return 0
     host=${host:-$saved_host}
     [[ -n $host ]] || return 0
@@ -7529,10 +7924,17 @@ menu_system_wireguard_listen() {
             continue
         fi
         peer=${menu_args[0]} endpoint=${menu_args[1]-} port=${menu_args[2]-}
+        if ! wireguard_normalize_public_key "$peer" >/dev/null; then
+            print_error '无效的线路机系统 WireGuard 公钥'
+            continue
+        fi
+        if [[ -n $endpoint ]] && ! menu_validate_field wireguard "$endpoint"; then endpoint=; fi
         if [[ -z $endpoint ]]; then
-            menu_read_local_address '线路机可访问的落地机 IP 或域名（留空返回）：' endpoint connect || return 1
+            menu_read_local_address '线路机可访问的落地机 IP 或域名（留空返回）：' endpoint wireguard || return 1
             [[ -n $endpoint ]] || return 0
-            menu_read 'UDP 端口（回车使用已配置端口或 51820）：' port || return 1
+        fi
+        if (( ${#menu_args[@]} == 1 )) || { [[ -n $port ]] && ! (require_port "$port"); }; then
+            menu_read_field port 'UDP 端口（回车使用已配置端口或 51820）：' port || return 1
         fi
         if [[ -n $port ]]; then options+=("$port"); fi
         menu_wizard_change "将启动系统 WireGuard，并用 $endpoint 导出落地机的配对链接。" \
@@ -8041,75 +8443,40 @@ menu_wizard_change() {
     if [[ $answer == yes ]]; then menu_execute '配置结果' "$@"; fi
 }
 
-menu_wizard_certificate() (
-    local tag=$1 current=$2 domain choice cert result mode email= chain= key= answer packages domain_prompt=节点域名
-    local -a needed=()
+menu_wizard_certificate() {
+    local tag=$1 current=$2 domain choice cert domain_prompt=节点域名
     menu_screen '配置 TLS 证书'
     if [[ ${3:-} == exit ]]; then
         menu_exit_address_hint tls
         domain_prompt='落地机 TLS 域名'
     fi
-    menu_read "$domain_prompt${current:+ [$current]}（0 返回）：" domain || return 1
-    [[ $domain != 0 ]] || return 0
-    domain=${domain:-$current}
-    deployment_domain_valid "$domain" || die '请输入完整的 TLS 域名'
+    menu_read_field domain "$domain_prompt${current:+ [$current]}（0 返回）：" domain "$current" zero || return 1
+    [[ -n $domain ]] || return 0
     menu_item 1 '使用已导入证书'
     menu_item 2 '导入证书链和私钥'
     menu_item 3 '自动签发并续期'
     menu_item 0 '返回'
-    menu_read '证书 [1]：' choice || return 1
-    case ${choice:-1} in
+    menu_read_certificate_choice choice || return 1
+    case $choice in
         1)
-            menu_pick_certificate cert "$domain" || {
-                result=$?
-                [[ $result == 2 ]]
-                return
-            }
+            menu_pick_certificate cert domain editable || { [[ $? == 2 ]]; return; }
             menu_wizard_change "节点 $tag 将使用为域名 $domain 选中的证书。应用时 Xray 可能短暂重启。" \
                 wizard node "$tag" --host "$domain" --cert "$cert"
-            return
             ;;
-        2)
-            mode=import
-            IFS= menu_read '证书链文件路径（留空返回）：' chain || return 1
-            [[ -n $chain ]] || return 0
-            IFS= menu_read '私钥文件路径（留空返回）：' key || return 1
-            [[ -n $key ]] || return 0
-            ;;
-        3)
-            mode=issue
-            printf '%s\n' '域名需解析到本机，Certbot 需要可用的公网 TCP 80。继续即同意 Let’s Encrypt 服务条款。'
-            menu_read 'Let’s Encrypt 联系邮箱（留空返回）：' email || return 1
-            [[ -n $email ]] || return 0
-            [[ $email =~ ^[A-Za-z0-9][^[:space:]@]*@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die '请输入有效邮箱'
-            ;;
-        0) return 0 ;;
-        *) die '请选择 1、2 或 3' ;;
+        2) menu_manage_certificate import "$domain" "$tag" ;;
+        3) menu_manage_certificate issue "$domain" "$tag" ;;
     esac
-    menu_confirm "为节点 $tag 准备证书并设置域名 $domain？[yes/N]：" answer || return 1
-    [[ $answer == yes ]] || return 0
-    packages=$(deployment_packages "$mode" no) || return 1
-    if [[ -n $packages ]]; then
-        mapfile -t needed <<< "$packages"
-        install_dependency_packages "${needed[@]}" || return 1
-    fi
-    local cert_name=
-    deployment_prepare_certificate "$mode" "$domain" "$email" "$chain" "$key" || return 1
-    menu_execute '配置 TLS 证书' wizard node "$tag" --host "$domain" --cert "$cert_name"
-)
+}
 
 menu_wizard_upstream() (
     local tag=$1 link previous=$2 target= port= type= wireguard_exit_key wireguard_relay_key wireguard_endpoint wireguard_slot
-    local upstream_protocol upstream_host upstream_port upstream_user upstream_password
+    local upstream_protocol upstream_host upstream_port upstream_user wireguard_pending
     menu_screen '导入落地机链接'
-    IFS= menu_read '落地机连接链接（输入不回显，留空返回）：' -s link || return 1
-    printf '\n'
+    menu_read_exit_link link 返回 || return 1
     [[ -n $link ]] || return 0
     if [[ $link == wireguard://* ]]; then
-        wireguard_parse_invite "$link" || wireguard_parse_link "$link" || { print_error '无效的落地机 WireGuard 链接'; return 1; }
         type=WireGuard target="$wireguard_endpoint。登记回传链接后使用$(wireguard_egress_hint "$wireguard_endpoint")"
     else
-        deployment_parse_link "$link" || { print_error '无效的落地机连接链接'; return 1; }
         type=$upstream_protocol target=$upstream_host port=$upstream_port
     fi
     new_workdir
@@ -8162,7 +8529,7 @@ menu_wizard_exit_link() {
         if ! wireguard_host_valid "$host"; then
             menu_screen '落地机连接链接'
             menu_exit_address_hint wireguard
-            menu_read_local_address '线路机可访问的落地机 IP 或域名（仅用于本次导出，留空返回）：' host connect || return 1
+            menu_read_local_address '线路机可访问的落地机 IP 或域名（仅用于本次导出，留空返回）：' host wireguard || return 1
             [[ -n $host ]] || return 0
         fi
         if [[ $mode == invite ]] || (( peers == 0 )); then
@@ -8194,7 +8561,7 @@ menu_wizard_exit_source() {
     menu_screen '设置允许的线路机来源'
     menu_exit_source_hint "$protocol"
     if [[ -n $current ]]; then printf '当前允许的来源 %s\n' "$current"; fi
-    while menu_read '允许的线路机来源 IP 或 CIDR（留空返回）：' value; do
+    while menu_read '允许的线路机来源 IP 或 CIDR（留空返回）：' --remember value; do
         [[ -n $value ]] || return 0
         if source=$(exit_allowed_source "$listen" "$value" "$protocol"); then
             menu_wizard_change "落地节点 $tag 将只转发来自 $source 的流量，Xray 可能短暂重启。" wizard exit-source "$tag" "$source"
@@ -8216,7 +8583,7 @@ menu_wizard_do() {
         check) ;;
         port)
             menu_screen '修改端口'
-            menu_read "节点 $tag 的新端口（当前 $port，留空返回）：" value || return 1
+            menu_read_field value "节点 $tag 的新端口（当前 $port，留空返回）：" port || return 1
             if [[ -n $value ]]; then
                 menu_wizard_change "节点 $tag 的端口将从 $port 改为 $value。请同步检查客户端和防火墙，Xray 可能短暂重启。" \
                     wizard node "$tag" --port "$value"
@@ -8232,6 +8599,7 @@ menu_wizard_do() {
                     address_purpose=tunnel
                 else
                     address_prompt='线路机可访问的落地机 IP 或域名'
+                    address_purpose=wireguard
                 fi
             fi
             menu_read_local_address "$address_prompt${host:+ [当前 $host]}（留空返回）：" value "$address_purpose" || return 1
@@ -8292,9 +8660,8 @@ menu_wizard_do() {
                 return
             fi
             printf '%s\n' '测试从本机通过此入站发起一次请求，使用当前路由。公网接入仍需从客户端验证。'
-            menu_read '测试 HTTP(S) 地址 [https://example.com/]（0 返回）：' value || return 1
-            [[ $value != 0 ]] || return 0
-            value=${value:-https://example.com/}
+            menu_read_field value '测试 HTTP(S) 地址 [https://example.com/]（0 返回）：' probe https://example.com/ zero || return 1
+            [[ -n $value ]] || return 0
             menu_confirm '发起测试请求？[yes/N]：' answer || return 1
             [[ $answer == yes ]] || return 0
             if menu_wizard_test_tools "$role"; then
@@ -8594,9 +8961,9 @@ menu_wizard_repair() {
     summary=$(wizard_host_status) || return 1
     if jq -e '.core != "ready" or .assets != "ready"' <<< "$summary" >/dev/null; then
         menu_screen '补齐缺失文件'
-        menu_read '获取内核和 Geo 数据的固定版本 [v26.11.9]（0 返回）：' version || return 1
-        [[ $version != 0 ]] || return 0
-        args+=(--version "${version:-v26.11.9}")
+        menu_read_field version '获取内核和 Geo 数据的固定版本 [v26.11.9]（0 返回）：' version v26.11.9 zero || return 1
+        [[ -n $version ]] || return 0
+        args+=(--version "$version")
     fi
     menu_wizard_change '从已保存的配置和验证过的安装包补齐缺失文件。保留现有节点、证书和端口。' wizard repair "${args[@]}"
 }
@@ -8642,10 +9009,8 @@ menu_wizard_install() (
     local version answer packages
     local -a needed=()
     menu_screen '安装 Xray'
-    menu_read 'Xray 内核固定版本 [v26.11.9]（0 返回）：' version || return 1
-    [[ $version != 0 ]] || return 0
-    version=${version:-v26.11.9}
-    [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]] || die '请输入固定版本标签'
+    menu_read_field version 'Xray 内核固定版本 [v26.11.9]（0 返回）：' version v26.11.9 zero || return 1
+    [[ -n $version ]] || return 0
     menu_confirm "安装内核 $version 和所需依赖？[yes/N]：" answer || return 1
     [[ $answer == yes ]] || return 0
     deployment_preflight || return 1
@@ -8751,7 +9116,7 @@ interactive_menu() {
         return
     fi
     local menu_path= menu_accent= menu_label= menu_muted= menu_warn= menu_ok= menu_bad= menu_reset= menu_output=
-    local menu_columns=80
+    local menu_columns=80 menu_eof=no HISTFILE=/dev/null HISTSIZE=100
     local screen_enter screen_leave screen_mode menu_workspace
     if terminal_color_enabled 1; then
         menu_accent=$'\e[1;36m'
@@ -8780,7 +9145,7 @@ interactive_menu() {
         '出站与落地机|menu_outbounds' \
         '用户与流量管理|menu_users' \
         '配置与网络|menu_network' \
-        '服务与日志|menu_service' \
+        '证书与 Certbot|menu_certs' \
         '内核安装、更新与备份|menu_maintenance' \
         '工具|menu_tools' \
         '部署向导|menu_deploy' || true
