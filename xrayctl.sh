@@ -39,6 +39,11 @@ terminal_color_enabled() {
     [[ -t $1 && -z ${NO_COLOR:-} && -n ${TERM:-} && $TERM != dumb ]]
 }
 
+strip_terminal_escapes() {
+    # CSI ranges describe ASCII bytes. Localized collation can reject [0-?].
+    LC_ALL=C sed -E $'s/\x1b\\[[0-?]*[ -/]*[@-~]//g' "$@"
+}
+
 print_error() {
     if [[ -t 0 && -t 1 ]] && terminal_color_enabled 2; then
         printf '\033[1;31m错误：\033[0m%s\n' "$*" >&2
@@ -4197,7 +4202,7 @@ qr_present() {
         [[ $cols =~ ^[1-9][0-9]*$ ]] || cols=80
         link_rows=$(((link_width + cols - 1) / cols))
         # One terminal row holds two rows of modules. Never wrap or page the symbol.
-        read -r height width < <(printf '%s\n' "$code" | sed -E $'s/\x1b\\[[0-9;]*m//g' | LC_ALL=C.UTF-8 wc -lL) || return 1
+        read -r height width < <(printf '%s\n' "$code" | strip_terminal_escapes | LC_ALL=C.UTF-8 wc -lL) || return 1
         # Odd margins in ANSIUTF8 can drop the white strip at the top on dark terminals.
         if (( margin > 2 && (width > cols || height + link_rows + 1 > rows) )); then
             margin=2
@@ -5730,9 +5735,19 @@ menu_show_result() {
     local title=$1 status=$2 action=$3 term_rows term_cols available offset index used width height choice line
     local page=0 direction=1 first=0 start end previous next pair_tag=${5:-}
     local -a lines=() boundaries=(0)
-    mapfile -t lines < <(sed -E $'s/\x1b\\[[0-?]*[ -/]*[@-~]//g' "$menu_output" |
-        LC_ALL=C tr -d '\000-\010\013-\037\177')
+    mapfile -t lines < <(
+        # Keep readable output if sed fails, but never pass raw controls to the terminal.
+        { strip_terminal_escapes "$menu_output" || cat -- "$menu_output"; } |
+            LC_ALL=C tr -d '\000-\010\013-\037\177' ||
+            printf '%s\n' '无法完整显示命令输出，请先核对执行结果。'
+    )
     rm -f -- "$menu_output"
+    if (( status == 0 && ${#lines[@]} == 0 )); then
+        case "$action" in
+            deploy) lines=('未收到部署结果。请先在 2 → 1 核对节点，已创建的节点可从 2 → 8 导出链接。') ;;
+            url|qr) lines=('未收到分享链接，请检查节点的连接地址和用户状态。') ;;
+        esac
+    fi
     if [[ ${4:-} == last ]]; then
         direction=-1
         boundaries[0]=${#lines[@]}
@@ -5750,7 +5765,7 @@ menu_show_result() {
             printf '%s操作完成%s\n\n' "$menu_ok" "$menu_reset"
         fi
         offset=${boundaries[page]}
-        if [[ $action == table && $status == 0 ]]; then
+        if [[ $action == table && $status == 0 && ${#lines[@]} -ge 2 ]]; then
             printf '%s\n' "${lines[@]:0:2}"
             first=2
             if (( offset < first )); then offset=$first; fi

@@ -96,11 +96,49 @@ menu() {
 }
 visible() { grep -Fq -- "$1" "$root/screen" || { echo "Expected on screen: $1" >&2; exit 1; }; }
 absent() { if grep -Fq -- "$1" "$root/screen"; then echo "Unexpected on screen: $1" >&2; exit 1; fi; }
+# Non-C collation can reject ASCII ranges in the terminal escape filter.
+result_locale=${LC_ALL:-${LANG:-C}}
+if [[ ${result_locale,,} == @(c|posix|c.utf8|c.utf-8) ]]; then
+    while read -r candidate; do
+        case ${candidate,,} in
+            en_us.utf8|en_us.utf-8|zh_cn.utf8|zh_cn.utf-8) result_locale=$candidate; break ;;
+        esac
+    done < <(locale -a 2>/dev/null)
+fi
+visible_link() {
+    local expected
+    expected=$(cli url "$1" default)
+    if [[ -z $expected ]] || ! grep -Fq -- "$expected" "$root/screen"; then
+        echo "Missing share link for $1" >&2
+        exit 1
+    fi
+    absent '操作完成'
+}
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -subj /CN=site.test \
     -addext subjectAltName=DNS:site.test -keyout "$root/key.pem" -out "$root/cert.pem" 2>/dev/null
 cli setup
 cli init standalone demo --protocol socks --port 1080 --host 127.0.0.1 >/dev/null
 cli url demo default | tr -d '\n' > "$root/url"
+LC_ALL=$result_locale menu 24 80 2 8 1 1 1 0 0 0
+visible '单条分享链接'
+visible_link demo
+(
+    source ./xrayctl.sh
+    menu_output=$root/result menu_ok='' menu_reset=''
+    printf '\033[1;32m部署完成。\033[0m\n%s\n' "$(< "$root/url")" > "$menu_output"
+    LC_ALL=$result_locale menu_show_result 部署结果 0 deploy last <<< 0 > "$root/screen"
+    visible '部署完成。'
+    absent '[1;32m'
+    visible_link demo
+    : > "$menu_output"
+    menu_show_result 部署结果 0 deploy last <<< 0 > "$root/screen"
+    visible '未收到部署结果'
+    absent '操作完成'
+    : > "$menu_output"
+    menu_show_result 分享链接 0 url <<< 0 > "$root/screen"
+    visible '未收到分享链接'
+    absent '操作完成'
+)
 menu 24 80 6 1 0 0 0
 absent 'TLS 域名（'
 visible '暂无已导入证书'
@@ -164,6 +202,8 @@ visible "$(< "$root/url")"
 absent 'QR-ROW'
 cli member add m >/dev/null
 cli member bind m demo default >/dev/null
+LC_ALL=$result_locale menu 24 80 4 6 1 4 1 1 0 0 0
+visible_link demo
 menu 24 80 4 6 1 4 1 2 0 0 0
 visible "$(< "$root/url")"
 visible 'QR-ROW'
@@ -186,14 +226,16 @@ if (( EUID == 0 )); then
     visible '无效端口'
     visible '监听地址必须是 IP'
     jq -e '.inbounds[1] | .tag=="xhttps2" and .port==1081 and .listen=="127.0.0.1"' "$root/conf/config.json" >/dev/null
-    menu 30 90 2 10 8 tls-node 1082 '' wrongpath /api other.test a site.test 1 yes 0 0 0 0
+    LC_ALL=$result_locale menu 30 90 2 10 8 tls-node 1082 '' wrongpath /api other.test a site.test 1 yes 0 0 0 0
+    visible_link tls-node
     visible '传输路径必须以 / 开头'
     visible '没有可用的证书覆盖该域名'
     visible '更正域名'
     jq -e '.inbounds[2] | .tag=="tls-node" and .port==1082 and .streamSettings.xhttpSettings.path=="/api"' "$root/conf/config.json" >/dev/null
     jq -e '.advertise["tls-node"]=="site.test"' "$root/base/state.json" >/dev/null
     # Keep the port, transport and path across a failed ACME challenge.
-    menu 30 90 9 1 a 8 retry 127.0.0.1 /retry 1083 missing.test 3 0 2 '' 1 admin@site.test yes e site.test '' yes 0 0 0 0 0
+    LC_ALL=$result_locale menu 30 90 9 1 a 8 retry 127.0.0.1 /retry 1083 missing.test 3 0 2 '' 1 admin@site.test yes e site.test '' yes 0 0 0 0 0
+    visible_link retry
     visible '没有可用的证书覆盖该域名'
     visible 'DNS 解析失败'
     visible '部署完成'
