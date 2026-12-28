@@ -130,6 +130,11 @@ visible_link() {
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -subj /CN=site.test \
     -addext subjectAltName=DNS:site.test -keyout "$root/key.pem" -out "$root/cert.pem" 2>/dev/null
 cli setup
+for topic in add init edit wizard list; do
+    cli help "$topic" > "$root/screen"
+    visible '限制入站ip或域名'
+    visible '限制出网ip'
+done
 for ip in 0.0.0.0 :: 0:0:0:0:0:0:0:0 ::ffff:192.0.2.1 0:0:0:0:0:FFFF:c000:201 ff02::1 255.255.255.255 192.0.2.0/24; do
     reject init standalone bad --protocol shadowsocks --listen "$ip"
 done
@@ -386,8 +391,8 @@ if (( EUID == 0 )); then
     visible '必须绑定一个具体 IP'
     visible '已选择本机 IP 2001:db8::8'
     visible '必须同为 IPv4 或同为 IPv6'
-    visible '客户端入站仅使用 IPv6'
-    visible '普通直连仅使用 IPv6'
+    visible '限制入站ip或域名 · 仅 IPv6，监听 2001:db8::8'
+    visible '限制出网ip · 普通直连仅使用 IPv6'
     check_direct v6 2001:db8::8 ForceIPv6 0.0.0.0/0
     visible_link v6
     [[ $(cli url v6 default) == *'@[2001:db8::8]:1085#'* ]]
@@ -396,6 +401,9 @@ if (( EUID == 0 )); then
     menu 32 110 2 9 1 1 0 0 0
     [[ $(<"$root/encoded") == "$(cli url v6 default)" ]]
     menu 32 110 2 4 1 2 4 1 '' yes 0 0 0
+    visible '限制入站ip或域名（监听 IP 和链接地址）'
+    visible '只修改链接地址（IP 或域名）'
+    visible '限制出网ip · 仅 IPv6，源地址 2001:db8::8'
     visible '已选择本机 IP 192.0.2.8'
     [[ $(cli url v6 default) == *'@192.0.2.8:1085#'* ]]
     check_direct v6 192.0.2.8 ForceIPv4 ::/0
@@ -405,7 +413,7 @@ if (( EUID == 0 )); then
     jq '.config' "$root/legacy" > "$root/conf/config.json"
     before=$(cli url v6 default)
     menu 32 110 2 4 1 4 no 0 0 0
-    visible '直连出口跟随监听 IP'
+    visible '限制出网ip（直连跟随监听 IP）'
     cmp "$root/legacy" "$root/base/state.json"
     touch "$root/fail-restart"
     menu 32 110 2 4 1 4 yes 0 0 0 0
@@ -413,8 +421,10 @@ if (( EUID == 0 )); then
     cmp "$root/legacy" "$root/base/state.json"
     mv "$root/fail-restart" "$root/restart-fixed"
     menu 32 110 9 1 3 4 yes 0 0 0 0
-    visible '出口未跟随监听 IP'
-    visible '直连仅 IPv4'
+    visible '修改节点参数或服务 · 限制入站ip或域名'
+    visible '连接与路由 · 限制出网ip'
+    visible '限制出网ip · 普通直连未绑定监听 IP'
+    visible '限制出网ip · 仅 IPv4，源地址 192.0.2.8'
     check_direct v6 192.0.2.8 ForceIPv4 ::/0
     [[ $(cli url v6 default) == "$before" ]]
     cli setup
@@ -423,8 +433,8 @@ if (( EUID == 0 )); then
     cmp "$root/before-cancel" "$root/base/state.json"
     menu 32 110 9 1 8 web 0.0.0.0 4 1 /path 1086 site.test 3 1 '' yes 0 0 0 0
     visible '必须绑定一个具体 IP'
-    visible '客户端入站仅使用 IPv4'
-    visible '普通直连仅使用 IPv4'
+    visible '限制入站ip或域名 · 仅 IPv4，监听 192.0.2.8'
+    visible '限制出网ip · 普通直连仅使用 IPv4'
     check_direct web 192.0.2.8 ForceIPv4 ::/0
     visible_link web
     [[ $(cli url web default) == *'@192.0.2.8:1086?'*'sni=site.test'*'host=site.test'* ]]
@@ -444,20 +454,34 @@ if (( EUID == 0 )); then
     cli setup
     menu 32 110 9 1 2 local6 v6 1088 yes 0 0 0 0
     check_direct local6 '' ForceIPv6 0.0.0.0/0
+    visible '限制出网ip · 仅 IPv6，源地址由系统选择'
     [[ $(cli url local6 default) == *'@[::1]:1088' ]]
     cli setup
     menu 32 110 9 2 4 relay '' 6 1 1087 '' no 0 0 0 0
     cmp "$root/before-cancel" "$root/base/state.json"
     menu 32 110 9 2 4 relay '' 6 1 1087 '' yes 0 0 0 0
-    visible '客户端入站仅使用 IPv6'
+    visible '限制入站ip或域名 · 仅 IPv6，监听 2001:db8::8'
+    visible '限制出网ip · 出网 IP 由落地机决定'
+    visible '限制出网ip · 已阻断，待配置落地机'
     absent '普通直连仅使用'
     visible_link relay
     cli wizard inspect relay | jq -e '.role=="relay" and .listen=="2001:db8::8" and .route_kind=="blocked"' >/dev/null
     cp "$root/base/state.json" "$root/before-edit"
     touch "$root/fail-restart"
     menu 32 110 9 2 2 7 4 1 '' yes 0 0 0 0
+    visible '限制入站ip或域名（监听 IP 和链接地址）'
     visible '已恢复旧配置'
     cmp "$root/before-edit" "$root/base/state.json"
     [[ ! -e $root/base/pending ]]
+    mv "$root/fail-restart" "$root/restart-fixed"
+    cli setup
+    cli init relay entry --upstream "$root/upstream" --protocol shadowsocks --listen 192.0.2.8 --host site.test >/dev/null
+    for path in '2 1 1' '2 4 1' '9 2 3'; do
+        read -r -a route <<< "$path"
+        menu 32 110 "${route[@]}" 0 0 0 0
+        visible '限制入站ip或域名 · 仅 IPv4，监听 192.0.2.8，链接地址 site.test'
+        visible '限制出网ip · 出网 IP 由落地机决定'
+        absent '直连跟随监听 IP'
+    done
 fi
 echo 'Client IP, menu, Certbot and QR regression tests passed'

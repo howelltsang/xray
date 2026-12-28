@@ -4891,9 +4891,10 @@ HELP
 用法：bash xrayctl.sh wizard repair [--version TAG] [--archive ZIP --sha256 HEX]
 
 菜单 9 根据现有配置推荐下一步。create 可在已管理的 Xray 上增设节点，init 用于初始配置。
-独立节点和线路机用 --listen 指定一个本机 IPv4 或 IPv6。用 edit TAG --listen IP 切换客户端入站。
-独立节点的普通直连出口跟随监听 IP。已绑定单个 IP 的旧节点可用 edit TAG --bind-egress 同步出口。
-node 的 --host 设置连接地址，--domain 设置客户端入站 TLS 证书域名，保留原有连接 IP。
+限制入站ip或域名
+  用 edit TAG --listen IP 绑定本机 IPv4 或 IPv6。--host 设置链接里的 IP 或域名，--domain 设置 TLS 证书域名。
+限制出网ip
+  独立节点普通直连跟随监听 IP。旧节点可用 edit TAG --bind-egress 同步。线路机经落地机出网。
 create relay 用 --outbound 指定已有落地机出站，与导入链接或上游文件的选项互斥。
 省略上游时会阻断此入口的流量，稍后可用 route TAG OUTBOUND 选择已有出站，或用 relay 导入链接。
 导入原生 WireGuard 链接后，请在落地机登记回传链接。IP 地址将绑定为出口，域名默认走 IPv4。
@@ -4914,9 +4915,13 @@ HELP
      [--wireguard-peer-link LINK | --wireguard-peer-key KEY]
 
 安装内核后，在初始配置上任选一种模板。
-standalone 和 relay 的客户端入站用 --listen 绑定一个具体的本机 IPv4 或 IPv6，默认 127.0.0.1。
-入站仅接受该 IP 上的连接。--host 可填同版本 IP 或域名，仅用于连接地址。
-standalone 普通直连仅用监听 IP 出网，回环监听只限定出网 IP 版本。add 选项见 help add。
+限制入站ip或域名
+  standalone 和 relay 用 --listen 绑定本机 IPv4 或 IPv6，默认 127.0.0.1。
+  --host 设置分享链接里的同版本 IP 或域名。域名不参与访问控制。
+限制出网ip
+  standalone 普通直连使用监听 IP 出网，回环监听只限定 IP 版本。relay 的出网 IP 由落地机决定。
+
+客户端入站选项见 help add。
 relay 创建入站和上游出站，只将该入站的流量发往上游。
       --upstream 接受权限不宽于 600 的原生出站 JSON，普通 SOCKS 上游须经加密隧道。
       --exit-link 读取权限不宽于 600 的落地机链接文件，可用 SOCKS5 + TLS、Trojan + TLS、私网 SOCKS5 或 WireGuard 链接。
@@ -4953,10 +4958,13 @@ key 在本机生成或查看 xrayctl 线路机公钥。relay-link 可在安装 X
 invite 导出落地机待配对链接，供线路机 init relay 导入。随后在线路机用 relay-link upstream 导出回传链接，
 在落地机用 peer add 登记。更换地址后重新登记回传链接即可替换同一公钥的绑定。peer list 的 sendThrough 显示绑定。
 回传链接以 wireguard:// 开头，含 ?peer=。测试生成的 xrayctl-check:// 凭据仅供 wizard verify 使用。
+
+限制出网ip
 线路机导入 IP 链接时仅走对应地址族，落地机以该 IP 为源地址，须能在本机绑定。域名须有 A 记录，默认走 IPv4，
 由落地机自动选择源 IPv4。使用未绑定链接或公钥添加新对端时按节点的连接地址设置出口。
 mode 用于调整已有出站，ipv4 适用于 IPv4 地址或域名，ipv6 适用于 IPv6 地址。dual 仅适合未绑定单个 IP 的双栈落地机。
 切换影响共用该出站的所有节点，保留密钥和配对。list 查看 WireGuard 入站和出站。
+
 HOST 填落地机自己的 IPv4、IPv6 或域名，须能从线路机访问。同一节点有多个对端时，导出须指定对端公钥。
 link 导出的配对链接供 xrayctl 线路机使用。profile 导出标准 WireGuard 配置模板，私钥在对应客户端本机填写。
 system 由 Linux 创建可供 SOCKS5 监听的 WireGuard 接口，可在安装 Xray 前使用。线路机运行 key，
@@ -4968,10 +4976,13 @@ HELP
 用法：bash xrayctl.sh add TAG --json FILE [--host HOST] [--disabled]
 用法：bash xrayctl.sh add TAG --protocol PROTOCOL [--port PORT] [--listen IP] [--host HOST] [--user NAME] [--disabled]
 
---listen 绑定一个具体的本机 IPv4 或 IPv6，仅接受该 IP 上的连接。默认 127.0.0.1，端口默认 443。
-使用普通直连时，出网源地址也绑定到这个 IP。回环仅限制出网 IP 版本。自定义路由与线路机上游保持原样。
-客户端入站不接受 0.0.0.0、:: 或 IPv4 映射的 IPv6。IPv6 直接填写，无需方括号。
-分享链接默认使用监听 IP，回环 TLS 默认用证书域名。--host 可指定同版本 IP 或域名。
+限制入站ip或域名
+  --listen 绑定本机 IPv4 或 IPv6，仅接受该 IP 上的连接。默认 127.0.0.1，端口默认 443。
+  客户端入站不接受 0.0.0.0、:: 或 IPv4 映射的 IPv6。IPv6 直接填写，无需方括号。
+  分享链接默认使用监听 IP，回环 TLS 默认用证书域名。--host 可指定同版本 IP 或域名。
+限制出网ip
+  普通直连使用监听 IP 出网，回环监听只限定 IP 版本。自定义路由与线路机上游保持原样。
+
 用 --json 导入客户端节点时，在文件内设置 listen。Unix 套接字不受 IP 选择影响。
 VLESS、Trojan、VMess TLS 需要 --cert NAME --domain DOMAIN。
 传输层用 --transport {raw|ws|grpc}，VLESS 另支持 xhttp。
@@ -4983,11 +4994,18 @@ HELP
             ;;
         edit)
             printf '%s\n' '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--bind-egress] [--path PATH] [--service-name NAME] [--allow-cleartext]' \
-                '客户端入站用 --listen 绑定单个本机 IPv4 或 IPv6，并同步更新链接地址。NAT 或域名请同时指定 --host。' \
-                '独立节点普通直连跟随 --listen 出网。旧节点单独用 --bind-egress 绑定现有监听 IP，保留链接。' \
-                '回环仅限定出网 IP 版本。--bind-egress 不适用于线路机、落地机或自定义路由。' \
-                '仅修改 --host 不会改变监听 IP。连接 IP 与监听 IP 须同为 IPv4 或同为 IPv6。' \
+                '限制入站ip或域名' \
+                '  --listen 绑定本机 IPv4 或 IPv6，并同步更新链接地址。NAT 或域名请同时指定 --host。' \
+                '  单独使用 --host 只修改链接中的同版本 IP 或域名，保留监听和出网设置。' \
+                '限制出网ip' \
+                '  独立节点普通直连跟随 --listen 出网。旧节点单独用 --bind-egress 绑定现有监听 IP，保留链接。' \
+                '  回环仅限定出网 IP 版本。--bind-egress 不适用于线路机、落地机或自定义路由。' \
                 '将明文 SOCKS5 或 HTTP 代理移出回环地址时，需用 --allow-cleartext 确认使用可信网络。'
+            ;;
+        list)
+            printf '%s\n' '用法：bash xrayctl.sh list' \
+                '限制入站ip或域名 · listen 和 listen_family 显示监听地址和 IP 版本。链接地址见 wizard inspect TAG 的 host。' \
+                '限制出网ip · egress_family 和 egress_ip 显示普通直连限制。回环只显示 IP 版本。线路机请核对落地机。'
             ;;
         info) printf '用法：bash xrayctl.sh info TAG [--show-secret]\n' ;;
         delete|enable|disable) printf '用法：bash xrayctl.sh %s TAG\n' "$topic" ;;
@@ -5061,7 +5079,7 @@ HELP
         key) printf '用法：bash xrayctl.sh key {x25519|password|shortid}\n' ;;
         port) printf '用法：bash xrayctl.sh port PORT\n' ;;
         help) printf '用法：bash xrayctl.sh help [命令]\n' ;;
-        menu|version|doctor|list|start|stop|restart|status|test|backup|backups|rollback|uuid)
+        menu|version|doctor|start|stop|restart|status|test|backup|backups|rollback|uuid)
             printf '用法：bash xrayctl.sh %s\n' "$topic"
             ;;
         *) usage_error "未知命令 $topic" ;;
@@ -5569,7 +5587,9 @@ menu_read_local_address() {
     while :; do
         filter=
         if [[ $purpose == client-ip ]]; then
-            menu_text '绑定一个本机 IP。输入 4 选 IPv4，6 选 IPv6，i 查看全部，也可直接填 IP。' 0 ''
+            menu_text '限制入站ip或域名 · 先选本机监听 IP。输入 4 选 IPv4，6 选 IPv6，i 查看全部，也可直接填 IP。' 0 ''
+        elif [[ $purpose == client-host ]]; then
+            menu_text '限制入站ip或域名 · 填写分享链接中的地址。域名由客户端解析，不作访问限制。输入 i 可选本机 IP。' 0 ''
         else
             menu_text '[i] 查询并选择本机 IP，也可直接输入地址。' 0 ''
         fi
@@ -5607,17 +5627,21 @@ menu_direct_hint() {
     local ip=$1 family=IPv4
     if [[ $ip == *:* ]]; then family=IPv6; fi
     if ip_is_loopback "$ip"; then
-        printf '普通直连仅使用 %s，出网源地址由系统选择。\n' "$family"
+        printf '限制出网ip · 普通直连仅使用 %s，源地址由系统选择。\n' "$family"
     else
-        printf '普通直连仅使用 %s，出网源地址为 %s。\n' "$family" "$ip"
+        printf '限制出网ip · 普通直连仅使用 %s，源地址为 %s。\n' "$family" "$ip"
     fi
 }
 
 menu_client_summary() {
-    local ip=$1 host=$2 family=IPv4
+    local ip=$1 host=$2 role=$3 family=IPv4
     if [[ $ip == *:* ]]; then family=IPv6; fi
-    printf '客户端入站仅使用 %s，绑定 %s，链接地址 %s。\n' "$family" "$ip" "$host"
-    if [[ $3 != relay ]]; then menu_direct_hint "$ip"; fi
+    printf '限制入站ip或域名 · 仅 %s，监听 %s，链接地址 %s。\n' "$family" "$ip" "$host"
+    if [[ $role == relay ]]; then
+        printf '限制出网ip · 出网 IP 由落地机决定，修改线路机监听 IP 不会改变出口。\n'
+    else
+        menu_direct_hint "$ip"
+    fi
     if deployment_domain_valid "$host"; then
         printf '请确认该域名指向此入口，避免客户端解析到其他 IP。\n'
     fi
@@ -5787,7 +5811,7 @@ menu_list_rows() {
     local subject=$1 headers filter input=''
     case $subject in
         节点)
-            headers='["节点", "协议", "入站", "监听地址", "直连出口", "端口", "状态"]'
+            headers='["节点", "协议", "入站", "监听地址", "直连出网", "端口", "状态"]'
             filter='.[] | [.tag, .protocol, ({"ipv4":"IPv4","ipv6":"IPv6","wildcard":"通配","mapped":"映射"}[.listen_family] // "—"),
                            .listen, ({"ipv4":"IPv4","ipv6":"IPv6"}[.egress_family] // "—"), .port, (.enabled | status)]'
             ;;
@@ -6538,6 +6562,36 @@ menu_user_action() {
     esac
 }
 
+# Use the effective route from wizard_facts even when a node is opened from
+# another role's wizard. A relay's listen IP says nothing about its exit IP.
+menu_ip_limits() {
+    jq -r '
+        select(.role != "exit" and .listen_family != "other" and .listen_family != null)
+        | ({"ipv4":"仅 IPv4","ipv6":"仅 IPv6","wildcard":"通配监听","mapped":"IPv4 映射地址"}[.listen_family]) as $family
+        | (if .host_status == "invalid" then "地址无效（\(.host)）"
+           elif .host == "" then "待配置" else .host end) as $host
+        | (if .egress_family == "ipv4" or .egress_family == "ipv6" then
+              (if .egress_family == "ipv4" then "仅 IPv4" else "仅 IPv6" end)
+              + (if .egress_ip == "" then "，源地址由系统选择" else "，源地址 \(.egress_ip)" end)
+           elif .role == "relay" and .route_kind == "blocked" then "已阻断，待配置落地机"
+           elif .route == "ready" and .route_kind == "upstream" then
+              ({"ipv4":"WireGuard 仅 IPv4，","ipv6":"WireGuard 仅 IPv6，","dual":"WireGuard 双栈，"}[.wireguard_mode] // "")
+              + "出网 IP 由落地机决定"
+           elif .can_bind_egress then "普通直连未绑定监听 IP"
+           else "请核对当前路由和出站配置" end) as $egress
+        | ("限制入站ip或域名 · \($family)，监听 \(.listen)，链接地址 \($host)",
+           "限制出网ip · \($egress)")
+        | gsub("[[:cntrl:]]"; "?")
+    '
+}
+
+menu_node_ip_limits() {
+    wireguard_jq "$WIZARD_STATUS_FILTERS"'
+        . as $state | node($tag)
+        | if client_entry($state) then wizard_facts($state) else {} end
+    ' --arg tag "$1" "$STATE" | menu_ip_limits
+}
+
 menu_node_action() {
     local operation=$1 tag=${2:-} scope=all member format
     if [[ $operation == @(url|qr) ]]; then scope=link; fi
@@ -6546,7 +6600,9 @@ menu_node_action() {
     fi
     case "$operation" in
         list)
-            menu_page "节点 · $tag" '返回' --step \
+            local limits
+            limits=$(menu_node_ip_limits "$tag") || return 1
+            menu_page "节点 · $tag" '返回' --step --guide "$limits" \
                 "查看节点|menu_node_action info $tag" \
                 "编辑节点|menu_node_action edit $tag" \
                 "启用节点|menu_node_action enable $tag" \
@@ -6591,12 +6647,17 @@ menu_node_action() {
 }
 
 menu_node_edit() {
-    local tag=$1 details guide transport security bind
+    local tag=$1 details guide transport security bind limits
     local -a items=(
         "修改连接地址|menu_node_edit_field host $tag"
         "修改监听地址|menu_node_edit_field listen $tag"
         "修改端口|menu_node_edit_field port $tag"
     )
+    limits=$(menu_node_ip_limits "$tag") || return 1
+    if [[ -n $limits ]]; then
+        items[0]="只修改链接地址（IP 或域名）|menu_node_edit_field host $tag"
+        items[1]="限制入站ip或域名（监听 IP 和链接地址）|menu_node_edit_field listen $tag"
+    fi
     details=$(node_jq '
         . as $state | (.advertise[$tag] // "") as $host
         | node($tag)
@@ -6608,11 +6669,10 @@ menu_node_edit() {
           "协议       │ \(.protocol)",
           "传输       │ \($transport)",
           "安全层     │ \($security)",
-          "连接地址   │ \(if $host == "" then "未设置" else $host end)",
-          "监听地址   │ \(.listen // "任意地址")",
-          (if $direct != null then "直连出口   │ \(if $state.direct_egress[$tag] != true then "未跟随监听 IP"
-              elif $direct.ip != "" then $direct.ip
-              elif $direct.family == "ipv4" then "仅 IPv4" else "仅 IPv6" end)" else empty end),
+          (if $limits == "" then
+              "连接地址   │ \(if $host == "" then "未设置" else $host end)",
+              "监听地址   │ \(.listen // "任意地址")"
+           else empty end),
           "端口       │ \(.port)",
           (if $transport == "ws" then "传输路径   │ \(.streamSettings.wsSettings.path // "/")"
            elif $transport == "xhttp" then "传输路径   │ \((.streamSettings.xhttpSettings // .streamSettings.splithttpSettings).path // "/")"
@@ -6624,7 +6684,7 @@ menu_node_edit() {
                              else "内嵌证书" end] | join(", ") | if . == "" then "未设置" else . end)"
            else empty end)
         | gsub("[[:cntrl:]]"; "?")
-    ' -r --arg tag "$tag" "$STATE") || return 1
+    ' -r --arg tag "$tag" --arg limits "$limits" "$STATE") || return 1
     transport=${details%%$'\n'*}
     guide=${details#*$'\n'}
     security=${guide%%$'\n'*}
@@ -6636,7 +6696,8 @@ menu_node_edit() {
         grpc) items+=("修改 gRPC 服务名|menu_node_edit_field service-name $tag") ;;
     esac
     if [[ $security == tls ]]; then items+=("更换 TLS 证书|menu_node_edit_field cert $tag"); fi
-    if [[ $bind == true ]]; then items+=("直连出口跟随监听 IP|menu_node_edit_field egress $tag"); fi
+    if [[ -n $limits ]]; then guide+=$'\n'"$limits"; fi
+    if [[ $bind == true ]]; then items+=("限制出网ip（直连跟随监听 IP）|menu_node_edit_field egress $tag"); fi
     menu_page "编辑节点 · $tag" '返回' --step --guide "$guide" "${items[@]}" || [[ $? == 2 ]]
 }
 
@@ -6680,8 +6741,10 @@ menu_node_edit_field() {
                     --arg tag "$tag" --arg ip "$value" "$STATE" >/dev/null; then
                     hint=$(menu_direct_hint "$value")
                     edit_options+=(--bind-egress)
+                else
+                    hint='限制出网ip · 保留当前路由和出网设置。'
                 fi
-                menu_wizard_change "节点 $tag 将从 $client_ip 改为仅监听 $value，链接地址为 $host。${hint}请重新导出客户端链接。Xray 可能短暂重启。" \
+                menu_wizard_change "限制入站ip或域名 · 节点 $tag 将从 $client_ip 改为仅监听 $value，链接地址为 $host。${hint}请重新导出客户端链接。Xray 可能短暂重启。" \
                     edit "$tag" --listen "$value" --host "$host" "${edit_options[@]}"
                 return
             fi
@@ -6717,7 +6780,7 @@ menu_node_import() {
 }
 
 menu_nodes() {
-    menu_page '节点管理' '返回' \
+    menu_page '节点管理' '返回' --guide $'限制入站ip或域名 · 客户端连接节点时使用的地址。\n限制出网ip · 访问网站时使用的源 IP。线路机由落地机出网。' \
         '列出节点|menu_node_action list' \
         '导入节点 JSON|menu_node_import' \
         '查看节点|menu_node_action info' \
@@ -8998,14 +9061,15 @@ menu_wizard_settings() {
         choices+=("配置 TLS 证书|menu_wizard_do cert $tag $role")
     fi
     if [[ $role != exit ]]; then
-        choices+=("绑定客户端入站 IP（仅 IPv4 或仅 IPv6）|menu_wizard_do listen $tag $role")
+        choices[0]="只修改链接地址（IP 或域名）|menu_wizard_do host $tag $role"
+        choices+=("限制入站ip或域名（监听 IP 和链接地址）|menu_wizard_do listen $tag $role")
     fi
     choices+=('本机 IPv6（影响整台机器）|menu_ipv6')
     menu_page "配置 $tag" '返回' --step --guide '选择要单独修改的项目。确认后才会应用。' "${choices[@]}" || [[ $? == 2 ]]
 }
 
 menu_wizard_links() {
-    local role=$1 tag=$2 node share='分享链接'
+    local role=$1 tag=$2 node guide='' share='分享链接'
     local -a choices=()
     node=$("$BASH" "$SCRIPT_PATH" wizard inspect "$tag") || return 1
     if [[ $role != exit ]] && ! jq -e '.link == "ready"' <<< "$node" >/dev/null; then
@@ -9038,16 +9102,22 @@ menu_wizard_links() {
     if [[ $role == relay ]]; then choices+=("$share|menu_wizard_do export $tag $role"); fi
     choices+=("测试实际联通|menu_wizard_do probe $tag $role")
     if [[ $role == standalone ]] && jq -e '.can_bind_egress and .egress_family == ""' <<< "$node" >/dev/null; then
-        choices+=("直连出口跟随监听 IP|menu_node_edit_field egress $tag")
+        choices+=("限制出网ip（直连跟随监听 IP）|menu_node_edit_field egress $tag")
     fi
     if [[ $role == relay ]]; then
         case $(jq -r '.wireguard_mode + "/" + .wireguard_default' <<< "$node") in
-            dual/ipv6) choices+=("WireGuard 出站改为仅 IPv6|menu_wizard_do wg-ipv6 $tag $role") ;;
-            dual/ipv4) choices+=("WireGuard 出站改为仅 IPv4|menu_wizard_do wg-ipv4 $tag $role") ;;
-            ipv4/*|ipv6/*) choices+=("WireGuard 出站恢复双栈（IPv4 和 IPv6）|menu_wizard_do wg-dual $tag $role") ;;
+            dual/ipv6) choices+=("限制出网ip · WireGuard 出站改为仅 IPv6|menu_wizard_do wg-ipv6 $tag $role") ;;
+            dual/ipv4) choices+=("限制出网ip · WireGuard 出站改为仅 IPv4|menu_wizard_do wg-ipv4 $tag $role") ;;
+            ipv4/*|ipv6/*) choices+=("限制出网ip · WireGuard 出站恢复双栈（IPv4 和 IPv6）|menu_wizard_do wg-dual $tag $role") ;;
         esac
     fi
-    menu_page "连接与路由 · $tag" '返回' --step "${choices[@]}" || [[ $? == 2 ]]
+    if [[ $role != exit ]]; then
+        guide=$(menu_ip_limits <<< "$node") || return 1
+        if jq -e '.egress_family | IN("ipv4","ipv6")' <<< "$node" >/dev/null; then
+            guide+=$'\n直连出网跟随监听 IP。如需更换，请返回「修改节点参数或服务」。'
+        fi
+    fi
+    menu_page "连接与路由 · $tag" '返回' --step --guide "$guide" "${choices[@]}" || [[ $? == 2 ]]
 }
 
 menu_wizard_progress() {
@@ -9056,7 +9126,7 @@ menu_wizard_progress() {
     local -a data
     mapfile -t data < <(jq -r '[.protocol, .listen, (.port // ""), .transport, .security, .host,
         .certificate, .listener, .route, .route_kind, .upstream, .upstream_protocol, .pairing, .source,
-        .host_status, .suggested_upstream, .wireguard_mode, .listen_family, .egress_family, .egress_ip]
+        .host_status, .suggested_upstream, .listen_family]
         | .[] | tostring | gsub("[[:cntrl:]]"; "?")' <<< "$node")
     local protocol=${data[0]} listen=${data[1]} security=${data[4]} address=${data[5]}
     local cert=${data[6]} listener=${data[7]} route=${data[8]} kind=${data[9]} upstream=${data[10]} upstream_protocol=${data[11]}
@@ -9087,36 +9157,20 @@ menu_wizard_progress() {
         */ambiguous/*) route_label='存在条件或自定义路由，需核对' ;;
         *) route_label='待配置此节点的路由' ;;
     esac
-    if [[ $role/$route/$kind == standalone/ready/direct ]]; then
-        case ${data[18]} in
-            ipv4) route_label='直连仅 IPv4' ;;
-            ipv6) route_label='直连仅 IPv6' ;;
-            *) route_label='已直连，出口未跟随监听 IP' ;;
-        esac
-        if [[ -n ${data[19]} ]]; then route_label+="，源地址 ${data[19]}"; fi
-    fi
     menu_wizard_host_guide "$host_state"
-    menu_wizard_row 入站 "$protocol / $transport，$listen 端口 ${port:-待配置}，$node_status"
-    if [[ $role != exit ]]; then
-        case ${data[17]} in
-            ipv4) menu_wizard_row 地址族 '仅 IPv4' ;;
-            ipv6) menu_wizard_row 地址族 '仅 IPv6' ;;
-            wildcard) menu_wizard_row 地址族 '通配监听，尚未绑定单个 IP' ;;
-            mapped) menu_wizard_row 地址族 'IPv4 映射地址，请改为直接绑定 IP' ;;
-        esac
+    if [[ $role == exit || ${data[16]} == other ]]; then
+        menu_wizard_row 入站 "$protocol / $transport，$listen 端口 ${port:-待配置}，$node_status"
+        if [[ ${data[14]} == invalid ]]; then address="地址无效（$address）"; fi
+        menu_wizard_row 地址 "${address:-待配置}"
+    else
+        menu_wizard_row 入站 "$protocol / $transport，端口 ${port:-待配置}，$node_status"
+        menu_ip_limits <<< "$node" || return 1
     fi
-    if [[ ${data[14]} == invalid ]]; then address="地址无效（$address）"; fi
-    menu_wizard_row 地址 "${address:-待配置}"
     if [[ $security == tls ]]; then menu_wizard_row 证书 "$cert_status"; fi
     if [[ $role == relay ]]; then
         if [[ -n $upstream ]]; then upstream_label="$upstream ($upstream_protocol)"
         elif [[ -n ${data[15]} ]]; then upstream_label="已配置 ${data[15]}，待连接路由"
         else upstream_label='待选择已有出站或导入落地机链接'; fi
-        case ${data[16]} in
-            dual) upstream_label+=' · IPv4 和 IPv6 双栈' ;;
-            ipv4) upstream_label+=' · 仅 IPv4' ;;
-            ipv6) upstream_label+=' · 仅 IPv6' ;;
-        esac
         menu_wizard_row 上游 "$upstream_label"
     fi
     menu_wizard_row 路由 "$route_label"
@@ -9144,6 +9198,11 @@ menu_wizard_progress() {
 }
 
 menu_wizard_node() {
+    local settings_title='修改节点参数或服务' links_title='连接与路由'
+    if [[ $1 != exit ]]; then
+        settings_title+=' · 限制入站ip或域名'
+        links_title+=' · 限制出网ip'
+    fi
     local role=$1 tag=$2 title host_state facts guide operation next status protocol security cert listener address_state route suggested enabled pairing service_state config link
     local -a fields choices
     title="$(menu_wizard_role_name "$role") · $tag"
@@ -9162,7 +9221,7 @@ menu_wizard_node() {
         service_state=$(jq -r .service <<< "$host_state") || return 1
         config=$(jq -r .config <<< "$host_state") || return 1
         if [[ $role != exit ]] && jq -e '.listen_family | IN("wildcard","mapped")' <<< "$facts" >/dev/null; then
-            operation=listen next='绑定客户端入站 IP'
+            operation=listen next='限制入站ip或域名'
         elif [[ $security == tls && $cert != ready && $cert != unchecked ]]; then
             operation=cert next='配置证书和域名'
         elif [[ $enabled != true ]]; then
@@ -9203,8 +9262,8 @@ menu_wizard_node() {
             guide+=$'\n按 Enter 执行建议的下一步。'
         fi
         choices=("$next|menu_wizard_do $operation $tag $role"
-                 "修改节点参数或服务|menu_wizard_settings $role $tag"
-                 "连接与路由|menu_wizard_links $role $tag"
+                 "$settings_title|menu_wizard_settings $role $tag"
+                 "$links_title|menu_wizard_links $role $tag"
                  "重新检查|menu_wizard_do check $tag $role")
         if [[ $role == exit ]]; then
             if [[ $protocol == wireguard && $operation != pair ]]; then choices+=("粘贴线路机回传链接|menu_wizard_do pair $tag $role"); fi
