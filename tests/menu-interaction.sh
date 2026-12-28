@@ -139,6 +139,23 @@ cli add v6 --protocol vless --security reality --target site.test --listen 2001:
 [[ $(cli url v4 default) == *'@192.0.2.8:443#'* ]]
 [[ $(cli url v6 default) == *'@[2001:db8::8]:443?'*'sni=site.test'* ]]
 cli list | jq -e 'map(.listen_family) == ["ipv4","ipv6"]' >/dev/null
+cli list | jq -e 'map(.egress_family)==["ipv4","ipv6"] and map(.egress_ip)==["192.0.2.8","2001:db8::8"]' >/dev/null
+check_direct() {
+    jq -e --arg tag "$1" --arg ip "$2" --arg strategy "$3" --arg blocked "$4" '
+        [.routing.rules[] | select(.inboundTag == [$tag])] as $rules
+        | .outbounds[0] == {tag:"direct",protocol:"freedom"} and ($rules | length) == 1 and
+          any(.outbounds[]; .tag == $rules[0].outboundTag and .protocol == "freedom" and
+              (.sendThrough // "") == $ip and .streamSettings.sockopt.domainStrategy == $strategy and
+              .settings.finalRules == [{action:"block", ip:[$blocked]}])
+    ' "$root/conf/config.json" >/dev/null
+}
+check_direct v4 192.0.2.8 ForceIPv4 ::/0
+check_direct v6 2001:db8::8 ForceIPv6 0.0.0.0/0
+cli disable v6 >/dev/null
+jq -e '(.outbounds|length)==3 and (.routing.rules|length)==1' "$root/conf/config.json" >/dev/null
+cli enable v6 >/dev/null
+check_direct v6 2001:db8::8 ForceIPv6 0.0.0.0/0
+reject outbound add direct-ip-192.0.2.8 --type direct
 reject add bad --protocol socks --listen 192.0.2.8
 visible 'allow-cleartext'
 reject add bad --protocol shadowsocks --listen 192.0.2.8 --host '[2001:db8::1]'
@@ -151,23 +168,49 @@ reject edit v4 --json "$root/inbound"
 cli info v4 --show-secret | jq '.listen="::1" | .port=8443' > "$root/inbound"
 reject edit v4 --json "$root/inbound" --host 192.0.2.8
 cli add imported --json "$root/inbound" --host ::1 >/dev/null
+check_direct imported '' ForceIPv6 0.0.0.0/0
 [[ $(cli url imported default) == *'@[::1]:8443#'* ]]
 cli delete imported >/dev/null
 printf '%s\n' '{"protocol":"vless","listen":"@local","settings":{"decryption":"none","clients":[{"email":"demo","id":"00000000-0000-4000-8000-000000000001"}]}}' > "$root/inbound"
 cli add socket --json "$root/inbound" >/dev/null
 reject edit socket --listen ::
+reject edit socket --bind-egress
 cli delete socket >/dev/null
 cp "$root/conf/config.json" "$root/original"
 cli edit v6 --listen 192.0.2.9 --host 203.0.113.9 >/dev/null
+check_direct v4 192.0.2.8 ForceIPv4 ::/0
+check_direct v6 192.0.2.9 ForceIPv4 ::/0
 [[ $(cli url v6 default) == *'@203.0.113.9:443?'* ]]
 jq -e --slurpfile old "$root/original" '
     .inbounds[0] == $old[0].inbounds[0] and
     .inbounds[1] == ($old[0].inbounds[1] | .listen="192.0.2.9" | del(.streamSettings.sockopt))
 ' "$root/conf/config.json" >/dev/null
+# An existing deployment has native direct routing and no binding metadata.
+# Synchronizing the exit alone must not rewrite the NAT link or the other node.
+jq 'del(.direct_egress)' "$root/base/state.json" > "$root/legacy"
+cp "$root/legacy" "$root/base/state.json"
+jq '.config' "$root/legacy" > "$root/conf/config.json"
+cli wizard inspect v6 | jq -e '.egress_family=="" and .can_bind_egress' >/dev/null
+before=$(cli url v6 default)
+cli edit v6 --bind-egress >/dev/null
+[[ $(cli url v6 default) == "$before" ]]
+check_direct v6 192.0.2.9 ForceIPv4 ::/0
+cli wizard inspect v4 | jq -e '.egress_family==""' >/dev/null
+cli wizard inspect v6 | jq -e '.egress_ip=="192.0.2.9" and .egress_family=="ipv4"' >/dev/null
+cli delete v6 >/dev/null
+jq -e '.direct_egress==null' "$root/base/state.json" >/dev/null
+jq -e '(.outbounds|length)==2 and .routing.rules==[]' "$root/conf/config.json" >/dev/null
+echo '{"type":"field","inboundTag":["v4"],"port":"25","outboundTag":"block"}' > "$root/acl"
+cli route add --json "$root/acl" >/dev/null
+reject edit v4 --bind-egress
+visible '普通直连路由'
+cli edit v4 --listen 192.0.2.10 >/dev/null
+jq -e --slurpfile acl "$root/acl" '.routing.rules==$acl and (.outbounds|length)==2' "$root/conf/config.json" >/dev/null
 cli setup
 echo '{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}' > "$root/upstream"
 reject init relay bad --upstream "$root/upstream" --protocol shadowsocks --listen ::
 cli init relay entry --upstream "$root/upstream" --protocol shadowsocks --listen ::1 >/dev/null
+reject edit entry --bind-egress
 cli wizard inspect entry | jq -e '.listen_family=="ipv6" and .upstream=="upstream" and .host=="::1"' >/dev/null
 cp "$root/conf/config.json" "$root/relay"
 cli edit entry --listen 127.0.0.1 >/dev/null
@@ -176,9 +219,15 @@ jq -e --slurpfile old "$root/relay" '
     $old[0].inbounds[0].streamSettings.sockopt.v6only == true and
     . == ($old[0] | .inbounds[0].listen="127.0.0.1" | del(.inbounds[0].streamSettings))
 ' "$root/conf/config.json" >/dev/null
+cli wizard route entry direct >/dev/null
+check_direct entry '' ForceIPv4 ::/0
+cli wizard route entry upstream >/dev/null
+cli wizard inspect entry | jq -e '.egress_family=="" and .upstream=="upstream"' >/dev/null
+jq -e '(.outbounds|length)==3 and .routing.rules[0].outboundTag=="upstream"' "$root/conf/config.json" >/dev/null
 # Exit-side listeners and source restrictions keep their separate semantics.
 cli setup
 cli init exit landing --listen 10.50.0.2 --source 10.50.0.3 >/dev/null
+reject edit landing --bind-egress
 cli edit landing --listen 10.50.0.4 >/dev/null
 jq -e '.advertise.landing=="10.50.0.2" and .config.routing.rules[0].sourceIP==["10.50.0.3/32"]' "$root/base/state.json" >/dev/null
 cli setup
@@ -338,6 +387,8 @@ if (( EUID == 0 )); then
     visible '已选择本机 IP 2001:db8::8'
     visible '必须同为 IPv4 或同为 IPv6'
     visible '客户端入站仅使用 IPv6'
+    visible '普通直连仅使用 IPv6'
+    check_direct v6 2001:db8::8 ForceIPv6 0.0.0.0/0
     visible_link v6
     [[ $(cli url v6 default) == *'@[2001:db8::8]:1085#'* ]]
     mv "$root/empty-qr" "$root/qr-fixed"
@@ -347,6 +398,25 @@ if (( EUID == 0 )); then
     menu 32 110 2 4 1 2 4 1 '' yes 0 0 0
     visible '已选择本机 IP 192.0.2.8'
     [[ $(cli url v6 default) == *'@192.0.2.8:1085#'* ]]
+    check_direct v6 192.0.2.8 ForceIPv4 ::/0
+    # Upgrade an IPv4 listener on both menu paths, preserving its credentials.
+    jq 'del(.direct_egress)' "$root/base/state.json" > "$root/legacy"
+    cp "$root/legacy" "$root/base/state.json"
+    jq '.config' "$root/legacy" > "$root/conf/config.json"
+    before=$(cli url v6 default)
+    menu 32 110 2 4 1 4 no 0 0 0
+    visible '直连出口跟随监听 IP'
+    cmp "$root/legacy" "$root/base/state.json"
+    touch "$root/fail-restart"
+    menu 32 110 2 4 1 4 yes 0 0 0 0
+    visible '已恢复旧配置'
+    cmp "$root/legacy" "$root/base/state.json"
+    mv "$root/fail-restart" "$root/restart-fixed"
+    menu 32 110 9 1 3 4 yes 0 0 0 0
+    visible '出口未跟随监听 IP'
+    visible '直连仅 IPv4'
+    check_direct v6 192.0.2.8 ForceIPv4 ::/0
+    [[ $(cli url v6 default) == "$before" ]]
     cli setup
     cp "$root/base/state.json" "$root/before-cancel"
     menu 32 110 9 1 4 cancel 6 0 0 0 0 0
@@ -354,10 +424,12 @@ if (( EUID == 0 )); then
     menu 32 110 9 1 8 web 0.0.0.0 4 1 /path 1086 site.test 3 1 '' yes 0 0 0 0
     visible '必须绑定一个具体 IP'
     visible '客户端入站仅使用 IPv4'
+    visible '普通直连仅使用 IPv4'
+    check_direct web 192.0.2.8 ForceIPv4 ::/0
     visible_link web
     [[ $(cli url web default) == *'@192.0.2.8:1086?'*'sni=site.test'*'host=site.test'* ]]
     # Model a pre-upgrade wildcard with an implicit TLS SNI and a custom socket option.
-    jq '.config.inbounds[0] |= (.listen="0.0.0.0" | del(.streamSettings.tlsSettings.serverName)
+    jq 'del(.direct_egress) | .config.inbounds[0] |= (.listen="0.0.0.0" | del(.streamSettings.tlsSettings.serverName)
         | .streamSettings.sockopt.tcpFastOpen=true) | .advertise.web="site.test"' \
         "$root/base/state.json" > "$root/legacy"
     cp "$root/legacy" "$root/base/state.json"
@@ -366,16 +438,19 @@ if (( EUID == 0 )); then
     visible '通配监听'
     cmp "$root/legacy" "$root/base/state.json"
     menu 32 110 9 1 1 6 1 '' yes 0 0 0 0
+    check_direct web 2001:db8::8 ForceIPv6 0.0.0.0/0
     [[ $(cli url web default) == *'@[2001:db8::8]:1086?'*'sni=site.test'* ]]
     jq -e '.inbounds[0].streamSettings.sockopt == {tcpFastOpen:true,v6only:true}' "$root/conf/config.json" >/dev/null
     cli setup
     menu 32 110 9 1 2 local6 v6 1088 yes 0 0 0 0
+    check_direct local6 '' ForceIPv6 0.0.0.0/0
     [[ $(cli url local6 default) == *'@[::1]:1088' ]]
     cli setup
     menu 32 110 9 2 4 relay '' 6 1 1087 '' no 0 0 0 0
     cmp "$root/before-cancel" "$root/base/state.json"
     menu 32 110 9 2 4 relay '' 6 1 1087 '' yes 0 0 0 0
     visible '客户端入站仅使用 IPv6'
+    absent '普通直连仅使用'
     visible_link relay
     cli wizard inspect relay | jq -e '.role=="relay" and .listen=="2001:db8::8" and .route_kind=="blocked"' >/dev/null
     cp "$root/base/state.json" "$root/before-edit"

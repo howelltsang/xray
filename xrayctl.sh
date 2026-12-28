@@ -814,8 +814,7 @@ initial_state() {
 JSON
 }
 
-# State names remain the public names. Only the runtime config gets private emails.
-IFS= read -r -d '' ACCOUNT_FILTERS <<'JQ' || true
+IFS= read -r -d '' CLIENT_FILTERS <<'JQ' || true
 def client_entry($s):
   . as $n | ($s.wizard_roles[.tag] // "") as $role
   | (.protocol | IN("vless","vmess","trojan","shadowsocks","http","socks"))
@@ -825,6 +824,50 @@ def client_entry($s):
     and (.protocol != "shadowsocks" or
       ((.settings.method | IN("2022-blake3-aes-128-gcm","2022-blake3-aes-256-gcm")) and
        all(.settings.clients[]?; .address == null)));
+def listen_family:
+  (.listen // "0.0.0.0") as $ip
+  | if ($ip | type) != "string" or ($ip | startswith("/") or startswith("@")) then "other"
+    elif ($ip | test("^[0:.]*$")) then "wildcard"
+    elif ($ip | test("^[0:]+:ffff:([0-9.]+|[0-9a-f]{1,4}:[0-9a-f]{1,4})$"; "i")) then "mapped"
+    elif ($ip | contains(":")) then "ipv6"
+    elif ($ip | test("^[0-9.]+$")) then "ipv4"
+    else "other" end;
+def plain_field_route:
+  (.type // "field") == "field" and (.outboundTag | type) == "string" and
+  (del(.type,.inboundTag,.outboundTag,.ruleTag) | length) == 0;
+# Only specialize the default direct outbound or the first unconditional route
+# dedicated to this node. Never insert a shortcut ahead of an ACL or upstream.
+def direct_binding($s):
+  .tag as $tag | $s.config as $c
+  | if ($s.wizard_roles[$tag] | IN("exit","relay")) or (client_entry($s) | not) or
+       ($c.routing.script // "") != "" or (listen_family | IN("ipv4","ipv6") | not)
+    then null else
+      (first(($c.routing.rules // []) | to_entries[] |
+        select(.value.inboundTag == null or (.value.inboundTag | index($tag)) != null)) // null) as $rule
+      | (if $rule == null then $c.outbounds[0]
+         elif $rule.value | .inboundTag == [$tag] and plain_field_route
+         then first($c.outbounds[] | select(.tag == $rule.value.outboundTag)) // null
+         else null end) as $target
+      | if $target.protocol == "freedom" and ($target | del(.tag,.protocol,.settings) | length) == 0
+           and ($target.settings // {}) == {}
+        then {family:listen_family, rule:$rule.key,
+              ip:(if .listen | test("^127\\.|^[0:]+:(0*1|0\\.0\\.0\\.1)$") then "" else .listen end)}
+        else null end
+    end;
+def bind_direct($tag; $required):
+  . as $s | (first(.config.inbounds[] | select(.tag == $tag)) | direct_binding($s)) as $binding
+  | if $binding != null then .direct_egress[$tag] = true
+    elif $required then error("仅支持绑定了单个 IP、使用普通直连路由的独立节点：" + $tag)
+    else del(.direct_egress[$tag]) end
+  | if (.direct_egress | length) == 0 then del(.direct_egress) else . end;
+def direct_status($s):
+  direct_binding($s) as $binding
+  | (if $s.direct_egress[.tag] then $binding else null end) as $b
+  | {egress_family:($b.family // ""), egress_ip:($b.ip // ""), can_bind_egress:($binding != null)};
+JQ
+
+# State names remain the public names. Only the runtime config gets private emails.
+IFS= read -r -d '' ACCOUNT_FILTERS <<'JQ' || true
 def login_protocol: .protocol == "socks" or .protocol == "http";
 def account_rows:
   . as $s | .config.inbounds[] as $n
@@ -864,7 +907,7 @@ account_reconcile() {
     local file=$1 nonce
     jq -e 'has("members") or .traffic == true or has("account_ids")' "$file" >/dev/null || return 0
     nonce=$(uuid) || return 1
-    jq -e "$ACCOUNT_FILTERS"'
+    jq -e "$CLIENT_FILTERS$ACCOUNT_FILTERS"'
       . as $s | [.members[]?.id] as $ids
       | if ($ids | length) != ($ids | unique | length) then error("成员 ID 重复") else . end
       | [account_rows | select(.entry)] | to_entries
@@ -879,8 +922,29 @@ account_reconcile() {
 }
 
 render_state() {
-    jq -es --arg stats_socket "$TRAFFIC_SOCKET" "$ACCOUNT_FILTERS
+    jq -es --arg stats_socket "$TRAFFIC_SOCKET" "$CLIENT_FILTERS$ACCOUNT_FILTERS
 $WIREGUARD_INBOUND_FILTERS"'
+        # Keep the native direct outbound and other nodes untouched. Force DNS
+        # to one family and also block opposite-family literals supplied by clients.
+        def direct_egress($state):
+            [.inbounds[] | .tag as $tag | select($state.direct_egress[$tag])
+             | direct_binding($state) | select(. != null)
+             | . + {node:$tag, out:("direct-ip-" + (if .ip == "" then .family else .ip | gsub(":";"-") end))}
+            ] as $bindings
+            | . as $config
+            | .outbounds += [$bindings | unique_by(.out)[] | . as $b
+                | if any($config.routing.balancers[]?; .fallbackTag == $b.out or
+                     any(.selector[]?; . as $prefix | $b.out | startswith($prefix)))
+                  then error("直连出口标签与负载均衡选择器冲突：" + .out) else . end
+                | (.family == "ipv4") as $v4
+                | {tag:.out, protocol:"freedom",
+                   streamSettings:{sockopt:{domainStrategy:(if $v4 then "ForceIPv4" else "ForceIPv6" end)}},
+                   settings:{finalRules:[{action:"block", ip:[if $v4 then "::/0" else "0.0.0.0/0" end]}]}}
+                | if $b.ip != "" then .sendThrough = $b.ip else . end]
+            | reduce $bindings[] as $b (.;
+                if $b.rule == null then
+                    .routing.rules += [{type:"field", inboundTag:[$b.node], outboundTag:$b.out}]
+                else .routing.rules[$b.rule].outboundTag = $b.out end);
         # Keep per-peer source bindings out of the shared direct outbound. Only
         # expand plain, scoped direct routes, never bypass a custom route or ACL.
         def wg_egress($state):
@@ -950,13 +1014,18 @@ $WIREGUARD_INBOUND_FILTERS"'
         | .routing.rules = ($rules | map(
             if has("outboundTag") and (.outboundTag as $tag | ($out | index($tag)) == null)
             then error("路由引用不存在的出站") else . end
-            | if has("inboundTag") then
-                if (.inboundTag | type) != "array" or ((.inboundTag - $in) | length) != 0
-                then error("路由引用不存在的入站") else . end
-                | .inboundTag -= $state.disabled_nodes
-                | select(.inboundTag | length > 0)
-              else . end
+            | if has("inboundTag") and ((.inboundTag | type) != "array" or ((.inboundTag - $in) | length) != 0)
+              then error("路由引用不存在的入站") else . end
           ))
+        | if ($state.direct_egress // {} | length) > 0 then
+            direct_egress($state) | (.outbounds | tagged) as $checked | .
+          else . end
+        | .routing.rules |= map(
+            if has("inboundTag") then
+                .inboundTag -= $state.disabled_nodes
+                | select(.inboundTag | length > 0)
+            else . end
+          )
         | if ($state.wireguard_egress // {} | length) > 0 then
             wg_egress($state) | (.outbounds | tagged) as $checked | .
           else . end
@@ -1240,7 +1309,7 @@ traffic_snapshot() {
     "$CORE" api statsquery --server="unix://$TRAFFIC_SOCKET" -timeout 3 > "$WORK/counters" || return 1
     [[ $invocation == "$(traffic_invocation)" ]] || return 1
     now=$(traffic_calendar "$(traffic_billing_day)") || return 1
-    jq -e "$ACCOUNT_FILTERS"'
+    jq -e "$CLIENT_FILTERS$ACCOUNT_FILTERS"'
       def pair($all; $prefix):
         {up:($all[$prefix + ">>>traffic>>>uplink"] // 0),
          down:($all[$prefix + ">>>traffic>>>downlink"] // 0)};
@@ -2146,14 +2215,6 @@ def tag_index($tag):
   map(.tag == $tag) | index(true) // error("不存在：" + $tag);
 def node($tag):
   .config.inbounds | .[tag_index($tag)];
-def listen_family:
-  (.listen // "0.0.0.0") as $ip
-  | if ($ip | type) != "string" or ($ip | startswith("/") or startswith("@")) then "other"
-    elif ($ip | test("^[0:.]*$")) then "wildcard"
-    elif ($ip | test("^[0:]+:ffff:([0-9.]+|[0-9a-f]{1,4}:[0-9a-f]{1,4})$"; "i")) then "mapped"
-    elif ($ip | contains(":")) then "ipv6"
-    elif ($ip | test("^[0-9.]+$")) then "ipv4"
-    else "other" end;
 def client_listen($ip):
   .listen = $ip
   | del(.streamSettings.sockopt.V6Only, .streamSettings.sockopt.v6Only)
@@ -2302,7 +2363,7 @@ JQ
 node_jq() {
     local filter=$1
     shift
-    jq -e "$NODE_JSON_FILTERS
+    jq -e "$CLIENT_FILTERS$NODE_JSON_FILTERS
 $filter" "$@"
 }
 
@@ -3228,8 +3289,6 @@ reality_server_settings() {
 }
 
 IFS= read -r -d '' WIZARD_ROUTING_FILTERS <<'JQ' || true
-def wizard_field_route: (.type // "field") == "field" and (.outboundTag | type) == "string" and
-  (del(.type, .inboundTag, .outboundTag, .ruleTag) | length) == 0;
 def wizard_applies_to($tag): (.inboundTag // [] | index($tag)) != null;
 def wizard_blanket_route:
   (.type // "field") == "field" and
@@ -3243,7 +3302,7 @@ def wizard_landing_rule($config; $tag):
         $protocol == "freedom" and (has("sourceIP") != has("source")) and
         ((.sourceIP // .source) | type == "array" and length > 0) and
         (del(.type, .inboundTag, .outboundTag, .sourceIP, .source, .ruleTag) | length) == 0
-      else $protocol == "blackhole" and wizard_field_route end);
+      else $protocol == "blackhole" and plain_field_route end);
 def wizard_guarded_exit($tag):
   .config as $config
   | (node($tag).protocol | IN("socks", "trojan")) and
@@ -3253,7 +3312,7 @@ def wizard_guarded_exit($tag):
 def wizard_default_routes($tag):
   if (.config.routing.script // "") != "" then error("此节点使用自定义路由脚本，请先在路由菜单检查")
   elif wizard_guarded_exit($tag) then error("请使用落地机的来源地址设置，以保留访问限制")
-  elif any(.config.routing.rules[]?; wizard_applies_to($tag) and (wizard_field_route | not))
+  elif any(.config.routing.rules[]?; wizard_applies_to($tag) and (plain_field_route | not))
   then error("此节点包含条件路由或负载均衡，请先在路由菜单检查")
   else . end;
 def wizard_route_entry($tag; $outbound):
@@ -3266,15 +3325,15 @@ def wizard_clear_pending_route($tag):
   wizard_pending_target($tag) as $pending
   | if $pending != null then
       .config.routing.rules |= ((. // []) |
-        map(select(.inboundTag != [$tag] or .outboundTag != $pending or (wizard_field_route | not))))
+        map(select(.inboundTag != [$tag] or .outboundTag != $pending or (plain_field_route | not))))
     else . end;
 def wizard_set_route($tag; $outbound):
   wizard_default_routes($tag)
   | wizard_clear_pending_route($tag)
   | (.config.routing.rules // []) as $rules
-  | (first($rules | to_entries[] | select(.value | .inboundTag == [$tag] and wizard_field_route)) // {}) as $existing
+  | (first($rules | to_entries[] | select(.value | .inboundTag == [$tag] and plain_field_route)) // {}) as $existing
   | (first($rules | to_entries[] | select(.value |
-       (wizard_field_route and wizard_applies_to($tag)) or
+       (plain_field_route and wizard_applies_to($tag)) or
        (wizard_blanket_route and (.inboundTag == null or wizard_applies_to($tag))))) // {}) as $anchor
   | ($anchor.key // ($rules | length)) as $index
   | (($existing.value // wizard_route_entry($tag; $outbound)) | .outboundTag = $outbound) as $rule
@@ -3300,12 +3359,13 @@ def wizard_route_to_existing($tag; $outbound; $relay_only):
     else wizard_set_route($tag; $outbound)
       | .wizard_roles[$tag] = (if $inbound.protocol == "wireguard" then "exit"
           elif $target.protocol == "freedom" then "standalone" else "relay" end)
+      | bind_direct($tag; false)
       # Reusing an outbound does not give this node permission to replace it on a later link import.
       | if (.wizard_upstreams[$tag] // $outbound) != $outbound then del(.wizard_upstreams[$tag]) else . end
     end;
 def wizard_replaced_landing_rule($config; $tag):
   .outboundTag as $outbound
-  | wizard_landing_rule($config; $tag) or (.inboundTag == [$tag] and wizard_field_route and
+  | wizard_landing_rule($config; $tag) or (.inboundTag == [$tag] and plain_field_route and
       any($config.outbounds[]; .tag == $outbound and wizard_builtin_type("freedom")));
 def wizard_builtin($preferred_tag; $protocol):
   first(.config.outbounds[] | select(.tag == $preferred_tag and wizard_builtin_type($protocol)) | .tag)
@@ -3328,7 +3388,8 @@ def wizard_set_exit_source($tag; $source):
   | wizard_builtin("block"; "blackhole") as $block
   | .config.routing.rules |= ([(wizard_route_entry($tag; $direct) + {sourceIP: [$source]}),
       wizard_route_entry($tag; $block)] + [(. // [])[] | select(wizard_replaced_landing_rule($config; $tag) | not)])
-  | .wizard_roles[$tag] = "exit";
+  | .wizard_roles[$tag] = "exit"
+  | bind_direct($tag; false);
 def wizard_shared_outbound($tag; $outbound):
   .config.outbounds[0].tag == $outbound or
   any(.config.routing.rules[]?; .outboundTag == $outbound and .inboundTag != [$tag]) or
@@ -3347,6 +3408,7 @@ def wizard_relay_outbound($tag; $base; $settings):
       then map(if .tag == $outbound then $entry else . end) else . + [$entry] end)
   | .wizard_upstreams[$tag] = $outbound
   | .wizard_roles[$tag] = "relay"
+  | bind_direct($tag; false)
   | if $settings.protocol == "blackhole" then
       .config.routing.rules |= ([wizard_route_entry($tag; $outbound)] + (. // []))
     else wizard_set_route($tag; $outbound) end;
@@ -3628,6 +3690,7 @@ node_configure() {
               {type: "field", inboundTag: [$tag], outboundTag: "block"}
             ]
           else . end
+        | if $mode == "standalone" or $mode == "add" then bind_direct($tag; false) else . end
     ' --arg tag "$node_tag" --slurpfile inbound "$WORK/node.json" --arg host "$host" --argjson disabled "$disabled" \
         --arg mode "$mode" --arg source "$source" --arg entrypoint "$entrypoint" --arg upstream_tag "$upstream_tag" \
         --arg egress "$egress" --arg reuse "${options[--outbound]-}" "${upstream_arg[@]}"
@@ -3759,6 +3822,10 @@ wizard_probe_http_request() {
 
 wizard_probe_ipv4_comparison() {
     local url=$1 proxy_port=$2 facts=$3 host addresses ipv4 result status upstream
+    if jq -e '.egress_family == "ipv6"' <<< "$facts" >/dev/null; then
+        print_error '此节点仅用 IPv6 直连，请检查目标域名的 AAAA 记录和本机 IPv6 出网。'
+        return 0
+    fi
     if jq -e '.wireguard_mode == "ipv6"' <<< "$facts" >/dev/null; then
         print_error 'WireGuard 出站仅使用 IPv6，请检查目标域名的 AAAA 记录和落地机 IPv6 出网。'
         return 0
@@ -3777,6 +3844,10 @@ wizard_probe_ipv4_comparison() {
     # Keep the request hostname and certificate verification while sending the resolved IP through SOCKS5.
     if result=$(wizard_probe_http_request "$url" "$proxy_port" 4 6 --connect-to "::$ipv4:" 2>/dev/null); then
         if [[ $result =~ ^[1-5][0-9]{2}$ ]]; then
+            if jq -e '.egress_family == "ipv4"' <<< "$facts" >/dev/null; then
+                printf 'IPv4 对照成功（HTTP %s）。此节点仅用 IPv4 直连，请检查 Xray 的 DNS 能否取得目标域名的 A 记录。\n' "$result" >&2
+                return 0
+            fi
             printf 'IPv4 对照成功（HTTP %s）。同一站点经本机解析得到的 IPv4 可达。请核对落地链路的 DNS 返回地址和 IPv6 出网。\n' "$result" >&2
             upstream=$(jq -r 'select(.wireguard_mode == "dual" and .wireguard_default != "ipv6") | .upstream' <<< "$facts") || return 0
             if [[ -n $upstream ]]; then
@@ -4044,8 +4115,8 @@ node_edit() {
     local -a operands=()
     local -A options=()
     local input host port listen path service_name client_ip= previous_host=
-    parse_options '--json --host --port --listen --path --service-name' '--allow-cleartext' "$@"
-    [[ ${#operands[@]} == 1 ]] || usage_error '用法：edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--path PATH] [--service-name NAME] [--allow-cleartext]'
+    parse_options '--json --host --port --listen --path --service-name' '--allow-cleartext --bind-egress' "$@"
+    [[ ${#operands[@]} == 1 ]] || usage_error '用法：edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--bind-egress] [--path PATH] [--service-name NAME] [--allow-cleartext]'
     require_tag "${operands[0]}"
     input=${options[--json]-}
     host=${options[--host]-}
@@ -4059,7 +4130,7 @@ node_edit() {
     else
         printf '%s\n' null > "$WORK/node.json"
     fi
-    if [[ -n $listen$host$input ]]; then
+    if [[ -n $listen$host$input || ${options[--bind-egress]+set} ]]; then
         client_ip=$(node_client_listen "${operands[0]}" "$WORK/node.json" "$listen") || return 1
         if [[ -n $client_ip ]]; then
             host=${host:-$listen}
@@ -4080,7 +4151,7 @@ node_edit() {
     fi
     if [[ ${options[--path]+set} ]]; then require_transport_path "$path"; fi
     if [[ ${options[--service-name]+set} ]]; then require_tag "$service_name"; fi
-    [[ -n $input$host$port$listen$path$service_name ]] || die '请指定要修改的字段'
+    [[ -n $input$host$port$listen$path$service_name || ${options[--bind-egress]+set} ]] || die '请指定要修改的字段'
     change_state node_mutate '
         (.config.inbounds | tag_index($tag)) as $index
         | if $inbound[0] != null then
@@ -4109,9 +4180,10 @@ node_edit() {
               elif $transport == "grpc" then .streamSettings.grpcSettings.serviceName = $service_name
               else error("服务名仅适用于 gRPC") end)
         | update_node_host($index; $tag; $host; $client_ip)
+        | if $bind or $listen != "" or $inbound[0] != null then bind_direct($tag; $bind) else . end
     ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host" \
         --arg port "$port" --arg listen "$listen" --arg path "$path" --arg service_name "$service_name" \
-        --arg client_ip "$client_ip"
+        --arg client_ip "$client_ip" --argjson bind "${options[--bind-egress]-false}"
 }
 
 node_tls_name() {
@@ -4265,8 +4337,9 @@ node_toggle_or_delete() {
         (.config.inbounds | tag_index($tag)) as $index
         | if $operation == "delete" then
             del(.config.inbounds[$index], .disabled_users[$tag], .advertise[$tag],
-                .wizard_roles[$tag], .wizard_upstreams[$tag], .wireguard_egress[$tag])
+                .wizard_roles[$tag], .wizard_upstreams[$tag], .wireguard_egress[$tag], .direct_egress[$tag])
             | if (.wireguard_egress | length) == 0 then del(.wireguard_egress) else . end
+            | if (.direct_egress | length) == 0 then del(.direct_egress) else . end
             | .disabled_nodes -= [$tag]
             | .config.routing.rules |= ((. // []) | map(
                 if (.inboundTag | type == "array" and index($tag) != null) then
@@ -4754,9 +4827,9 @@ node_command() {
         list)
             [[ $# == 0 ]] || die '用法：list'
             node_jq '
-                .disabled_nodes as $disabled | .config.inbounds
+                . as $state | .config.inbounds
                 | map(.tag as $tag | {tag, protocol, listen, listen_family: listen_family, port,
-                    enabled: (($disabled | index($tag)) == null)})
+                    enabled: (($state.disabled_nodes | index($tag)) == null)} + direct_status($state))
             ' "$STATE"
             ;;
         info) node_info "$@" ;;
@@ -4819,6 +4892,7 @@ HELP
 
 菜单 9 根据现有配置推荐下一步。create 可在已管理的 Xray 上增设节点，init 用于初始配置。
 独立节点和线路机用 --listen 指定一个本机 IPv4 或 IPv6。用 edit TAG --listen IP 切换客户端入站。
+独立节点的普通直连出口跟随监听 IP。已绑定单个 IP 的旧节点可用 edit TAG --bind-egress 同步出口。
 node 的 --host 设置连接地址，--domain 设置客户端入站 TLS 证书域名，保留原有连接 IP。
 create relay 用 --outbound 指定已有落地机出站，与导入链接或上游文件的选项互斥。
 省略上游时会阻断此入口的流量，稍后可用 route TAG OUTBOUND 选择已有出站，或用 relay 导入链接。
@@ -4841,8 +4915,8 @@ HELP
 
 安装内核后，在初始配置上任选一种模板。
 standalone 和 relay 的客户端入站用 --listen 绑定一个具体的本机 IPv4 或 IPv6，默认 127.0.0.1。
-入站仅接受该 IP 上的连接。--host 可填同版本 IP 或域名。此设置不改变上游和出口。
-standalone 创建入站，沿用默认直连出站。add 选项见 help add。
+入站仅接受该 IP 上的连接。--host 可填同版本 IP 或域名，仅用于连接地址。
+standalone 普通直连仅用监听 IP 出网，回环监听只限定出网 IP 版本。add 选项见 help add。
 relay 创建入站和上游出站，只将该入站的流量发往上游。
       --upstream 接受权限不宽于 600 的原生出站 JSON，普通 SOCKS 上游须经加密隧道。
       --exit-link 读取权限不宽于 600 的落地机链接文件，可用 SOCKS5 + TLS、Trojan + TLS、私网 SOCKS5 或 WireGuard 链接。
@@ -4895,6 +4969,7 @@ HELP
 用法：bash xrayctl.sh add TAG --protocol PROTOCOL [--port PORT] [--listen IP] [--host HOST] [--user NAME] [--disabled]
 
 --listen 绑定一个具体的本机 IPv4 或 IPv6，仅接受该 IP 上的连接。默认 127.0.0.1，端口默认 443。
+使用普通直连时，出网源地址也绑定到这个 IP。回环仅限制出网 IP 版本。自定义路由与线路机上游保持原样。
 客户端入站不接受 0.0.0.0、:: 或 IPv4 映射的 IPv6。IPv6 直接填写，无需方括号。
 分享链接默认使用监听 IP，回环 TLS 默认用证书域名。--host 可指定同版本 IP 或域名。
 用 --json 导入客户端节点时，在文件内设置 listen。Unix 套接字不受 IP 选择影响。
@@ -4907,8 +4982,10 @@ SOCKS5、HTTP 客户端入站模板只支持原生明文代理，默认监听回
 HELP
             ;;
         edit)
-            printf '%s\n' '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--path PATH] [--service-name NAME] [--allow-cleartext]' \
+            printf '%s\n' '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--bind-egress] [--path PATH] [--service-name NAME] [--allow-cleartext]' \
                 '客户端入站用 --listen 绑定单个本机 IPv4 或 IPv6，并同步更新链接地址。NAT 或域名请同时指定 --host。' \
+                '独立节点普通直连跟随 --listen 出网。旧节点单独用 --bind-egress 绑定现有监听 IP，保留链接。' \
+                '回环仅限定出网 IP 版本。--bind-egress 不适用于线路机、落地机或自定义路由。' \
                 '仅修改 --host 不会改变监听 IP。连接 IP 与监听 IP 须同为 IPv4 或同为 IPv6。' \
                 '将明文 SOCKS5 或 HTTP 代理移出回环地址时，需用 --allow-cleartext 确认使用可信网络。'
             ;;
@@ -5526,10 +5603,21 @@ menu_client_host() {
     client_host=${client_host:-$ip}
 }
 
+menu_direct_hint() {
+    local ip=$1 family=IPv4
+    if [[ $ip == *:* ]]; then family=IPv6; fi
+    if ip_is_loopback "$ip"; then
+        printf '普通直连仅使用 %s，出网源地址由系统选择。\n' "$family"
+    else
+        printf '普通直连仅使用 %s，出网源地址为 %s。\n' "$family" "$ip"
+    fi
+}
+
 menu_client_summary() {
     local ip=$1 host=$2 family=IPv4
     if [[ $ip == *:* ]]; then family=IPv6; fi
     printf '客户端入站仅使用 %s，绑定 %s，链接地址 %s。\n' "$family" "$ip" "$host"
+    if [[ $3 != relay ]]; then menu_direct_hint "$ip"; fi
     if deployment_domain_valid "$host"; then
         printf '请确认该域名指向此入口，避免客户端解析到其他 IP。\n'
     fi
@@ -5646,7 +5734,7 @@ menu_add_protocol() {
         [[ $host != 0 ]] || return 0
         args+=(--host "$host")
     fi
-    menu_client_summary "$address" "${host:-$domain}"
+    menu_client_summary "$address" "${host:-$domain}" add
     menu_confirm '确认创建？[yes/N]：' answer || return 1
     if [[ $answer == yes ]]; then
         menu_deploy_wizard add "$name" "$protocol" "${host:-$domain}" "${args[@]}"
@@ -5699,9 +5787,9 @@ menu_list_rows() {
     local subject=$1 headers filter input=''
     case $subject in
         节点)
-            headers='["节点", "协议", "地址族", "监听地址", "端口", "状态"]'
+            headers='["节点", "协议", "入站", "监听地址", "直连出口", "端口", "状态"]'
             filter='.[] | [.tag, .protocol, ({"ipv4":"IPv4","ipv6":"IPv6","wildcard":"通配","mapped":"映射"}[.listen_family] // "—"),
-                           .listen, .port, (.enabled | status)]'
+                           .listen, ({"ipv4":"IPv4","ipv6":"IPv6"}[.egress_family] // "—"), .port, (.enabled | status)]'
             ;;
         用户)
             headers='["用户", "状态"]'
@@ -6503,24 +6591,28 @@ menu_node_action() {
 }
 
 menu_node_edit() {
-    local tag=$1 details guide transport security
+    local tag=$1 details guide transport security bind
     local -a items=(
         "修改连接地址|menu_node_edit_field host $tag"
         "修改监听地址|menu_node_edit_field listen $tag"
         "修改端口|menu_node_edit_field port $tag"
     )
     details=$(node_jq '
-        (.advertise[$tag] // "") as $host
+        . as $state | (.advertise[$tag] // "") as $host
         | node($tag)
+        | direct_binding($state) as $direct
         | (.streamSettings | stream_network) as $transport
         | (.streamSettings.security // "none") as $security
-        | $transport, $security,
+        | $transport, $security, (($direct != null and $state.direct_egress[$tag] != true) | tostring),
           "字段       │ 当前值",
           "协议       │ \(.protocol)",
           "传输       │ \($transport)",
           "安全层     │ \($security)",
           "连接地址   │ \(if $host == "" then "未设置" else $host end)",
           "监听地址   │ \(.listen // "任意地址")",
+          (if $direct != null then "直连出口   │ \(if $state.direct_egress[$tag] != true then "未跟随监听 IP"
+              elif $direct.ip != "" then $direct.ip
+              elif $direct.family == "ipv4" then "仅 IPv4" else "仅 IPv6" end)" else empty end),
           "端口       │ \(.port)",
           (if $transport == "ws" then "传输路径   │ \(.streamSettings.wsSettings.path // "/")"
            elif $transport == "xhttp" then "传输路径   │ \((.streamSettings.xhttpSettings // .streamSettings.splithttpSettings).path // "/")"
@@ -6537,19 +6629,22 @@ menu_node_edit() {
     guide=${details#*$'\n'}
     security=${guide%%$'\n'*}
     guide=${guide#*$'\n'}
+    bind=${guide%%$'\n'*}
+    guide=${guide#*$'\n'}
     case "$transport" in
         ws|xhttp) items+=("修改传输路径|menu_node_edit_field path $tag") ;;
         grpc) items+=("修改 gRPC 服务名|menu_node_edit_field service-name $tag") ;;
     esac
     if [[ $security == tls ]]; then items+=("更换 TLS 证书|menu_node_edit_field cert $tag"); fi
+    if [[ $bind == true ]]; then items+=("直连出口跟随监听 IP|menu_node_edit_field egress $tag"); fi
     menu_page "编辑节点 · $tag" '返回' --step --guide "$guide" "${items[@]}" || [[ $? == 2 ]]
 }
 
 menu_node_edit_field() {
-    local field=$1 tag=$2 value prompt host answer client_ip=
+    local field=$1 tag=$2 value prompt host answer client_ip= hint=
     local -a edit_options=()
     menu_screen "编辑节点 · $tag"
-    if [[ $field == host || $field == listen ]]; then
+    if [[ $field == host || $field == listen || $field == egress ]]; then
         client_ip=$(node_client_listen "$tag") || return 1
     fi
     case "$field" in
@@ -6560,6 +6655,11 @@ menu_node_edit_field() {
             else
                 menu_read_local_address '客户端可访问的 IP 或域名（留空取消）：' value advertise || return 1
             fi
+            ;;
+        egress)
+            menu_wizard_change "节点 $tag 将保留现有链接和账号。$(menu_direct_hint "$client_ip")Xray 可能短暂重启。" \
+                edit "$tag" --bind-egress
+            return
             ;;
         listen)
             if [[ -n $client_ip ]]; then
@@ -6576,7 +6676,12 @@ menu_node_edit_field() {
             if [[ -n $client_ip ]]; then
                 menu_client_host host "$value" || return 1
                 [[ $host != 0 ]] || return 0
-                menu_wizard_change "节点 $tag 将从 $client_ip 改为仅监听 $value，链接地址为 $host。请重新导出客户端链接。Xray 可能短暂重启。" \
+                if node_jq '. as $s | node($tag) | .listen = $ip | direct_binding($s) != null' \
+                    --arg tag "$tag" --arg ip "$value" "$STATE" >/dev/null; then
+                    hint=$(menu_direct_hint "$value")
+                    edit_options+=(--bind-egress)
+                fi
+                menu_wizard_change "节点 $tag 将从 $client_ip 改为仅监听 $value，链接地址为 $host。${hint}请重新导出客户端链接。Xray 可能短暂重启。" \
                     edit "$tag" --listen "$value" --host "$host" "${edit_options[@]}"
                 return
             fi
@@ -6626,7 +6731,7 @@ menu_nodes() {
 }
 
 menu_member_rows() {
-    jq -r "$MENU_PICK_FILTER$ACCOUNT_FILTERS"'
+    jq -r "$MENU_PICK_FILTER$CLIENT_FILTERS$ACCOUNT_FILTERS"'
       . as $s
       | menu_rows($offset;$limit;
           if $mode == "members" then
@@ -7739,7 +7844,7 @@ menu_deploy_role() (
             if [[ -n $domain ]]; then printf '客户端连接地址 %s。\n' "$domain"; fi
             printf '仅转发来自线路机来源 %s 的流量。\n' "$source"
         else
-            menu_client_summary "$listen" "${host:-$domain}"
+            menu_client_summary "$listen" "${host:-$domain}" "$role"
         fi
         if [[ $role == exit && $protocol == socks ]]; then
             printf '认证方式为 SOCKS5 账号密码。请确保线路机经已有加密隧道访问该端口。\n'
@@ -8226,19 +8331,16 @@ def wizard_target($state; $tag):
   first($state.config.outbounds[] | select(.tag == $tag)) // {};
 def wizard_applies($tag):
   .inboundTag == null or ((.inboundTag | type) == "array" and (.inboundTag | index($tag)) != null);
-def wizard_plain_rule:
-  (.type // "field") == "field" and (.outboundTag | type) == "string" and
-  ((keys - ["type","inboundTag","outboundTag","ruleTag"]) | length) == 0;
 def wizard_exit_source($state; $tag):
   .inboundTag == [$tag] and
   ((.sourceIP // .source) as $source
     | ($source | type == "array" and length > 0)
-      and (del(.sourceIP, .source) | wizard_plain_rule)
+      and (del(.sourceIP, .source) | plain_field_route)
       and (wizard_target($state; .outboundTag) |
            .protocol == "freedom" and (.settings.redirect // "") == "" and
            (.proxySettings.tag // .streamSettings.sockopt.dialerProxy // "") == ""));
 def wizard_exit_block($state; $tag):
-  .inboundTag == [$tag] and wizard_plain_rule and wizard_target($state; .outboundTag).protocol == "blackhole";
+  .inboundTag == [$tag] and plain_field_route and wizard_target($state; .outboundTag).protocol == "blackhole";
 def wizard_exit_acl($state; $tag):
   (.[0] | wizard_exit_source($state; $tag)) and (.[1] | wizard_exit_block($state; $tag));
 def wizard_target_kind:
@@ -8253,21 +8355,21 @@ def wizard_facts($state):
   | ($rules | map(select(.inboundTag == [$tag]))) as $scoped
   | ($applicable[0] // {}) as $first
   | (if ($applicable | length) == 0 then $state.config.outbounds[0] // {}
-     elif $first | wizard_plain_rule then wizard_target($state; $first.outboundTag)
+     elif $first | plain_field_route then wizard_target($state; $first.outboundTag)
      else {} end) as $target
   | ($target | wizard_target_kind) as $kind
   | (if (try $state.wizard_roles[$tag] catch null) | IN("standalone","relay","exit") then $state.wizard_roles[$tag]
      elif .protocol == "wireguard" or
           ((.protocol | IN("trojan","socks")) and any($scoped[]; wizard_exit_source($state; $tag)))
        then "exit"
-     elif $kind == "upstream" or any($scoped[]; wizard_plain_rule and (wizard_target($state; .outboundTag) | wizard_target_kind) == "upstream")
+     elif $kind == "upstream" or any($scoped[]; plain_field_route and (wizard_target($state; .outboundTag) | wizard_target_kind) == "upstream")
        then "relay"
      elif $kind == "direct" then "standalone"
      else "unknown" end) as $role
   | (if $role == "exit" and ($applicable | wizard_exit_acl($state; $tag)) then "exit" else $kind end) as $actual_kind
   | (if ($state.config.routing.script // "") != "" then "ambiguous"
      elif $actual_kind == "exit" then "ready"
-     elif ($applicable | length) > 0 and ($first | wizard_plain_rule | not) then "ambiguous"
+     elif ($applicable | length) > 0 and ($first | plain_field_route | not) then "ambiguous"
      elif $target.protocol == null then "invalid"
      elif ($target.proxySettings.tag // $target.streamSettings.sockopt.dialerProxy // $target.settings.redirect // "") != ""
        then "ambiguous"
@@ -8281,7 +8383,7 @@ def wizard_facts($state):
   | ($state.disabled_users[$tag] // []) as $disabled_users
   | ([try (user_field as $field | .settings[$field][] | user_name | select(type == "string" and (test("[[:cntrl:]]") | not)) |
            . as $name | select(($disabled_users | index($name)) == null)) catch empty]) as $users
-  | {tag: $tag, role: $role, protocol: (.protocol // ""), listen: (.listen // "0.0.0.0"), listen_family: listen_family, port,
+  | direct_status($state) + {tag: $tag, role: $role, protocol: (.protocol // ""), listen: (.listen // "0.0.0.0"), listen_family: listen_family, port,
      enabled: $enabled, transport: (.streamSettings | stream_network), security: (.streamSettings.security // "none" | ascii_downcase),
      host: ($state.advertise[$tag] // ""), user: (first($users[] | select(. == "default")) // $users[0] // ""),
      route: $route, route_kind: $actual_kind, route_scoped: ($first.inboundTag == [$tag]),
@@ -8935,6 +9037,9 @@ menu_wizard_links() {
     esac
     if [[ $role == relay ]]; then choices+=("$share|menu_wizard_do export $tag $role"); fi
     choices+=("测试实际联通|menu_wizard_do probe $tag $role")
+    if [[ $role == standalone ]] && jq -e '.can_bind_egress and .egress_family == ""' <<< "$node" >/dev/null; then
+        choices+=("直连出口跟随监听 IP|menu_node_edit_field egress $tag")
+    fi
     if [[ $role == relay ]]; then
         case $(jq -r '.wireguard_mode + "/" + .wireguard_default' <<< "$node") in
             dual/ipv6) choices+=("WireGuard 出站改为仅 IPv6|menu_wizard_do wg-ipv6 $tag $role") ;;
@@ -8951,7 +9056,7 @@ menu_wizard_progress() {
     local -a data
     mapfile -t data < <(jq -r '[.protocol, .listen, (.port // ""), .transport, .security, .host,
         .certificate, .listener, .route, .route_kind, .upstream, .upstream_protocol, .pairing, .source,
-        .host_status, .suggested_upstream, .wireguard_mode, .listen_family]
+        .host_status, .suggested_upstream, .wireguard_mode, .listen_family, .egress_family, .egress_ip]
         | .[] | tostring | gsub("[[:cntrl:]]"; "?")' <<< "$node")
     local protocol=${data[0]} listen=${data[1]} security=${data[4]} address=${data[5]}
     local cert=${data[6]} listener=${data[7]} route=${data[8]} kind=${data[9]} upstream=${data[10]} upstream_protocol=${data[11]}
@@ -8982,6 +9087,14 @@ menu_wizard_progress() {
         */ambiguous/*) route_label='存在条件或自定义路由，需核对' ;;
         *) route_label='待配置此节点的路由' ;;
     esac
+    if [[ $role/$route/$kind == standalone/ready/direct ]]; then
+        case ${data[18]} in
+            ipv4) route_label='直连仅 IPv4' ;;
+            ipv6) route_label='直连仅 IPv6' ;;
+            *) route_label='已直连，出口未跟随监听 IP' ;;
+        esac
+        if [[ -n ${data[19]} ]]; then route_label+="，源地址 ${data[19]}"; fi
+    fi
     menu_wizard_host_guide "$host_state"
     menu_wizard_row 入站 "$protocol / $transport，$listen 端口 ${port:-待配置}，$node_status"
     if [[ $role != exit ]]; then
