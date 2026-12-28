@@ -232,6 +232,43 @@ normalize_cidr() {
     fi
 }
 
+# Xray can open a dual-stack socket for either wildcard. Go also treats
+# IPv4-mapped IPv6 literals as IPv4, including their hexadecimal spellings.
+require_client_ip() {
+    local address=$1 network
+    [[ $address != *[[:space:][:cntrl:]]* ]] || die '客户端入站地址不能包含空白或控制字符'
+    [[ $address != *%* ]] || die '客户端入站不支持带作用域的 IPv6 地址'
+    [[ $address != */* ]] || die '客户端入站请填写单个 IP，不要填写 CIDR'
+    network=$(normalize_cidr "$address") || die "${2:-客户端入站监听地址必须是 IP}"
+    case "$network" in
+        'ip 0.0.0.0/32'|'ip6 0:0:0:0:0:0:0:0/128')
+            die '客户端入站必须绑定一个具体 IP，不能使用 0.0.0.0 或 ::' ;;
+        'ip6 0:0:0:0:0:ffff:'*)
+            die '请直接填写 IPv4 地址，不能使用 IPv4 映射的 IPv6 地址' ;;
+        'ip 255.255.255.255/32'|'ip 22'[4-9].*|'ip 23'[0-9].*|'ip6 ff'??:*)
+            die '客户端入站不能使用广播或组播地址' ;;
+    esac
+}
+
+require_client_host() {
+    local listen=$1 host=$2
+    if [[ $host == localhost ]] || deployment_domain_valid "$host"; then return 0; fi
+    if [[ $host == \[*:*\] ]]; then host=${host:1:-1}; fi
+    require_client_ip "$host" '请填写有效的连接 IP 或域名'
+    [[ ( $listen == *:* && $host == *:* ) || ( $listen != *:* && $host != *:* ) ]] ||
+        die '连接 IP 和监听 IP 必须同为 IPv4 或同为 IPv6，请核对 --listen 和 --host'
+}
+
+require_client_addresses() {
+    require_client_ip "$1"
+    if [[ -n $2 && $2 != "$1" ]]; then require_client_host "$1" "$2"; fi
+}
+
+# Preserve the advertised TLS domain for a reverse proxy on the same host.
+client_uses_local_tls() {
+    [[ -n $2 ]] && ip_is_loopback "$1"
+}
+
 certificate_import() {
     local name=$1 chain=$2 key=$3 lineage=${4:-} base=$CONF_DIR/certs stage
     local directory=$CONF_DIR/certs/$1 public_key private_public_key
@@ -2109,6 +2146,31 @@ def tag_index($tag):
   map(.tag == $tag) | index(true) // error("不存在：" + $tag);
 def node($tag):
   .config.inbounds | .[tag_index($tag)];
+def listen_family:
+  (.listen // "0.0.0.0") as $ip
+  | if ($ip | type) != "string" or ($ip | startswith("/") or startswith("@")) then "other"
+    elif ($ip | test("^[0:.]*$")) then "wildcard"
+    elif ($ip | test("^[0:]+:ffff:([0-9.]+|[0-9a-f]{1,4}:[0-9a-f]{1,4})$"; "i")) then "mapped"
+    elif ($ip | contains(":")) then "ipv6"
+    elif ($ip | test("^[0-9.]+$")) then "ipv4"
+    else "other" end;
+def client_listen($ip):
+  .listen = $ip
+  | del(.streamSettings.sockopt.V6Only, .streamSettings.sockopt.v6Only)
+  | if ($ip | contains(":")) then .streamSettings.sockopt.v6only = true
+    else del(.streamSettings.sockopt.v6only)
+      | if .streamSettings.sockopt == {} then del(.streamSettings.sockopt) else . end
+      | if .streamSettings == {} then del(.streamSettings) else . end
+    end;
+# Older TLS nodes used the advertised DNS name as implicit SNI.
+def update_node_host($index; $tag; $host; $client_ip):
+  if $host == "" then . else
+    (.advertise[$tag] // "") as $old
+    | .config.inbounds[$index].streamSettings as $stream
+    | if $client_ip != "" and $stream.security == "tls" and ($stream.tlsSettings.serverName // "") == "" and
+         ($old | test("^[a-zA-Z0-9.-]*[a-zA-Z][a-zA-Z0-9.-]*$")) and ($host | test(":|^[0-9.]+$"))
+      then .config.inbounds[$index].streamSettings.tlsSettings.serverName = $old else . end
+    | .advertise[$tag] = $host end;
 def relay_outbound:
   .protocol | type == "string" and length > 0 and
     (ascii_downcase | IN("freedom", "direct", "blackhole", "block", "dns", "loopback") | not);
@@ -2248,6 +2310,21 @@ node_mutate() {
     local original=$1 filter=$2
     shift 2
     node_jq "$filter" "$@" "$original"
+}
+
+node_client_listen() {
+    # Classify an imported replacement using the node's role and routing ACLs.
+    # A native Unix socket has no IP family.
+    node_jq "$ACCOUNT_FILTERS"'
+        . as $s | if $replacement[0] != null then $replacement[0] | .tag = $tag else node($tag) end
+        | if client_entry($s) then
+            (.listen // "0.0.0.0")
+            | if $override != "" then $override
+              elif startswith("/") or startswith("@") then ""
+              elif . == "" then "0.0.0.0"
+              elif test("[[:cntrl:]]") then error("无效监听 IP") else . end
+          else "" end
+    ' -r --arg tag "$1" --slurpfile replacement "${2:-/dev/null}" --arg override "${3:-}" "$STATE"
 }
 
 # Each command declares its value options and switches. Operands and options are
@@ -3335,6 +3412,19 @@ node_configure() {
     socks_tls=${options[--socks-tls]-false}
     case "$security" in tls|reality) ;; *) die '安全层须为 tls 或 reality' ;; esac
     if [[ ${options[--target]+set} && $security != reality ]]; then die '--target 仅用于 REALITY'; fi
+    # Check the client endpoint before an upstream invite can create a relay key.
+    if [[ -n $input ]]; then
+        [[ ! ${options[--listen]+set} ]] || die '原生 JSON 请在文件内设置 listen'
+        [[ ! ${options[--security]+set} && ! ${options[--target]+set} ]] ||
+            die '原生 JSON 已包含安全层设置'
+        [[ ! ${options[--service-name]+set} ]] || die '--service-name 仅用于 gRPC 模板'
+        load_private_json "$input" > "$WORK/node.json" || return 1
+        listen=$(node_client_listen "$node_tag" "$WORK/node.json") || return 1
+        if [[ -n $listen ]]; then require_client_addresses "$listen" "$host"; fi
+    elif [[ $mode != exit ]]; then
+        if [[ -z ${options[--host]-} ]] && ! client_uses_local_tls "$listen" "$domain"; then host=$listen; fi
+        require_client_addresses "$listen" "$host"
+    fi
     case "$mode" in
         relay)
             if [[ ${options[--outbound]+set} ]]; then
@@ -3413,20 +3503,13 @@ node_configure() {
 
     if [[ $protocol == wireguard ]]; then
         wireguard_write_inbound "$listen" "$port" "$wireguard_peer_key" > "$WORK/node.json" || return 1
-    elif [[ -n $input ]]; then
-        [[ ! ${options[--security]+set} && ! ${options[--target]+set} ]] ||
-            die '原生 JSON 已包含安全层设置'
-        [[ ! ${options[--service-name]+set} ]] || die '--service-name 仅用于 gRPC 模板'
-        load_private_json "$input" > "$WORK/node.json"
-    else
+    elif [[ -z $input ]]; then
         require_tag "$user"
-        require_ip "$listen"
         if [[ $security == reality ]]; then
             [[ $protocol == vless && $transport == raw ]] || die 'REALITY 模板使用 VLESS RAW + Vision'
-            [[ -n ${options[--target]-} && -n $host && -z $cert && -z $domain ]] ||
-                die 'REALITY 需要 --target 和 --host，证书和 TLS 域名选项留给 TLS 模板'
+            [[ -n ${options[--target]-} && -z $cert && -z $domain ]] ||
+                die 'REALITY 需要 --target，证书和 TLS 域名选项留给 TLS 模板'
             [[ ! ${options[--path]+set} ]] || die 'REALITY RAW 模板不使用 --path'
-            if ! deployment_domain_valid "$host"; then require_ip "$host"; fi
             reality_server_settings "${options[--target]}" > "$WORK/reality.json" || return 1
             reality_arg=(--slurpfile reality "$WORK/reality.json")
             vision=true
@@ -3450,7 +3533,6 @@ node_configure() {
                 [[ $transport == raw && $vision == false && -z $cert && -z $domain &&
                    ! ${options[--path]+set} && ! ${options[--security]+set} ]] ||
                     die 'Shadowsocks 2022 模板仅支持原生 TCP'
-                if [[ -z $host ]] && ip_is_loopback "$listen"; then host=$listen; fi
                 node_generate_credential "$protocol" "$WORK/ss-server-key" "$ss_method"
                 ss_key_arg=(--rawfile ss_server_key "$WORK/ss-server-key")
                 ;;
@@ -3462,7 +3544,6 @@ node_configure() {
                     if [[ ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
                         die '明文代理仅默认允许回环；私网或加密隧道地址需 --allow-cleartext'
                     fi
-                    if [[ -z $host ]] && ip_is_loopback "$listen"; then host=$listen; fi
                 fi
                 ;;
             *)
@@ -3510,7 +3591,8 @@ node_configure() {
                     | .streamSettings.tlsSettings.alpn = ["h2"]
                   else . end
               end
-        ' -n --arg listen "$listen" --arg port "$port" --arg protocol "$protocol" \
+            | if $mode != "exit" then client_listen($listen) else . end
+        ' -n --arg mode "$mode" --arg listen "$listen" --arg port "$port" --arg protocol "$protocol" \
             --arg member "$user" --rawfile credential "$WORK/credential" --argjson vision "$vision" --argjson socks_tls "$socks_tls" \
             --arg transport "$transport" --arg cert "$CONF_DIR/certs/$cert" --arg path "$path" \
             --arg host "$host" --arg domain "$domain" --arg service_name "$service_name" --arg ss_method "$ss_method" "${ss_key_arg[@]}" \
@@ -3961,7 +4043,7 @@ node_cleartext_needs_confirmation() {
 node_edit() {
     local -a operands=()
     local -A options=()
-    local input host port listen path service_name
+    local input host port listen path service_name client_ip= previous_host=
     parse_options '--json --host --port --listen --path --service-name' '--allow-cleartext' "$@"
     [[ ${#operands[@]} == 1 ]] || usage_error '用法：edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--path PATH] [--service-name NAME] [--allow-cleartext]'
     require_tag "${operands[0]}"
@@ -3972,6 +4054,21 @@ node_edit() {
     path=${options[--path]-}
     service_name=${options[--service-name]-}
     if [[ ${options[--port]+set} ]]; then require_port "$port"; fi
+    if [[ -n $input ]]; then
+        load_private_json "$input" > "$WORK/node.json" || return 1
+    else
+        printf '%s\n' null > "$WORK/node.json"
+    fi
+    if [[ -n $listen$host$input ]]; then
+        client_ip=$(node_client_listen "${operands[0]}" "$WORK/node.json" "$listen") || return 1
+        if [[ -n $client_ip ]]; then
+            host=${host:-$listen}
+            if [[ -z $host ]]; then
+                previous_host=$(jq -r --arg tag "${operands[0]}" '.advertise[$tag] // ""' "$STATE") || return 1
+            fi
+            require_client_addresses "$client_ip" "${host:-$previous_host}"
+        fi
+    fi
     if [[ ${options[--listen]+set} ]]; then
         require_ip "$listen"
         if [[ -z $input && ! ${options[--allow-cleartext]+set} ]] && ! ip_is_loopback "$listen"; then
@@ -3984,11 +4081,6 @@ node_edit() {
     if [[ ${options[--path]+set} ]]; then require_transport_path "$path"; fi
     if [[ ${options[--service-name]+set} ]]; then require_tag "$service_name"; fi
     [[ -n $input$host$port$listen$path$service_name ]] || die '请指定要修改的字段'
-    if [[ -n $input ]]; then
-        load_private_json "$input" > "$WORK/node.json"
-    else
-        printf '%s\n' null > "$WORK/node.json"
-    fi
     change_state node_mutate '
         (.config.inbounds | tag_index($tag)) as $index
         | if $inbound[0] != null then
@@ -4002,7 +4094,9 @@ node_edit() {
           else . end
         | .config.inbounds[$index] |= (
             if $port != "" then .port = ($port | tonumber) else . end
-            | if $listen != "" then .listen = $listen else . end
+            | if $listen == "" then .
+              elif $client_ip != "" then client_listen($listen)
+              else .listen = $listen end
             | (.streamSettings | stream_network) as $transport
             | if $path == "" then .
               elif $transport == "ws" then .streamSettings.wsSettings.path = $path
@@ -4014,9 +4108,10 @@ node_edit() {
             | if $service_name == "" then .
               elif $transport == "grpc" then .streamSettings.grpcSettings.serviceName = $service_name
               else error("服务名仅适用于 gRPC") end)
-        | if $host != "" then .advertise[$tag] = $host else . end
+        | update_node_host($index; $tag; $host; $client_ip)
     ' --arg tag "${operands[0]}" --slurpfile inbound "$WORK/node.json" --arg host "$host" \
-        --arg port "$port" --arg listen "$listen" --arg path "$path" --arg service_name "$service_name"
+        --arg port "$port" --arg listen "$listen" --arg path "$path" --arg service_name "$service_name" \
+        --arg client_ip "$client_ip"
 }
 
 node_tls_name() {
@@ -4043,7 +4138,7 @@ wizard_check_node_tls() {
 }
 
 wizard_configure_command() {
-    local operation=${1:-} tag port= host= cert= source= outbound= security effective_host inbound listen protocol reply
+    local operation=${1:-} tag port= host= cert= domain= source= outbound= security effective_host inbound listen protocol reply client_ip=
     local -a operands=()
     local -A options=()
     [[ $# -gt 0 ]] || usage_error '用法：wizard node|relay|route|exit-source ...'
@@ -4051,42 +4146,62 @@ wizard_configure_command() {
     lock_manager
     case "$operation" in
         node)
-            parse_options '--port --host --cert' '' "$@"
+            parse_options '--port --host --cert --domain' '' "$@"
             [[ ${#operands[@]} == 1 && ${#options[@]} -gt 0 ]] ||
-                usage_error '用法：wizard node TAG [--port PORT] [--host HOST] [--cert NAME]'
+                usage_error '用法：wizard node TAG [--port PORT] [--host HOST] [--cert NAME] [--domain DOMAIN]'
             tag=${operands[0]}
             require_tag "$tag"
             if [[ ${options[--port]+set} ]]; then
                 require_port "${options[--port]}"
                 port=${options[--port]}
             fi
+            if [[ ${options[--host]+set} || ${options[--domain]+set} ]]; then
+                client_ip=$(node_client_listen "$tag") || return 1
+            fi
+            if [[ ${options[--domain]+set} ]]; then
+                domain=${options[--domain]}
+                [[ -n $client_ip ]] && deployment_domain_valid "$domain" || die '请指定客户端入站的 TLS 域名'
+            fi
             if [[ ${options[--host]+set} ]]; then
                 host=${options[--host]}
-                wireguard_host_valid "$host" || die '请输入可用的连接 IP 或域名'
+                if [[ -n $client_ip ]]; then
+                    require_client_ip "$client_ip"
+                    require_client_host "$client_ip" "$host"
+                else
+                    wireguard_host_valid "$host" || die '请输入可用的连接 IP 或域名'
+                fi
             fi
             if [[ ${options[--cert]+set} ]]; then
                 cert=${options[--cert]}
                 require_tag "$cert"
             fi
-            if [[ -n $cert || -n $host ]]; then
+            if [[ -n $cert$host$domain ]]; then
                 security=$(node_jq 'node($tag).streamSettings.security // "none"' -r --arg tag "$tag" "$STATE") || return 1
                 if [[ $security == tls ]]; then
-                    effective_host=$(node_tls_name "$tag" "$host") || return 1
+                    if [[ -n $domain ]]; then
+                        effective_host=$domain
+                    elif [[ -n $client_ip ]] && ! deployment_domain_valid "$host"; then
+                        effective_host=$(node_tls_name "$tag") || return 1
+                    else
+                        effective_host=$(node_tls_name "$tag" "$host") || return 1
+                    fi
                     wizard_check_node_tls "$tag" "$effective_host" "$cert" || return 1
-                elif [[ -n $cert ]]; then
-                    die '证书仅适用于 TLS 节点'
+                elif [[ -n $cert$domain ]]; then
+                    die '证书和证书域名仅适用于 TLS 节点'
                 fi
             fi
             change_state node_mutate '
                 (.config.inbounds | tag_index($tag)) as $index
                 | if $port != "" then .config.inbounds[$index].port = ($port | tonumber) else . end
-                | if $host != "" then .advertise[$tag] = $host else . end
+                | update_node_host($index; $tag; $host; $client_ip)
+                | if $domain != "" then .config.inbounds[$index].streamSettings.tlsSettings.serverName = $domain else . end
                 | if $cert != "" then .config.inbounds[$index].streamSettings.tlsSettings.certificates |=
                     (if length > 1 then error("此节点有多份证书，请在节点配置中编辑")
                      else [((.[0] // {}) | del(.certificate, .key) |
                        .certificateFile = ($cert + "/fullchain.pem") | .keyFile = ($cert + "/privkey.pem"))] end)
                   else . end
-            ' --arg tag "$tag" --arg port "$port" --arg host "$host" --arg cert "${cert:+$CONF_DIR/certs/$cert}"
+            ' --arg tag "$tag" --arg port "$port" --arg host "$host" --arg cert "${cert:+$CONF_DIR/certs/$cert}" \
+                --arg client_ip "$client_ip" --arg domain "$domain"
             ;;
         relay)
             parse_options '--exit-link' '' "$@"
@@ -4640,7 +4755,7 @@ node_command() {
             [[ $# == 0 ]] || die '用法：list'
             node_jq '
                 .disabled_nodes as $disabled | .config.inbounds
-                | map(.tag as $tag | {tag, protocol, listen, port,
+                | map(.tag as $tag | {tag, protocol, listen, listen_family: listen_family, port,
                     enabled: (($disabled | index($tag)) == null)})
             ' "$STATE"
             ;;
@@ -4693,7 +4808,7 @@ HELP
 用法：bash xrayctl.sh wizard inspect TAG
 用法：bash xrayctl.sh wizard create {standalone|relay|exit} TAG [init 选项]
 用法：bash xrayctl.sh wizard create relay TAG --outbound OUTBOUND [add 选项]
-用法：bash xrayctl.sh wizard node TAG [--port PORT] [--host HOST] [--cert NAME]
+用法：bash xrayctl.sh wizard node TAG [--port PORT] [--host HOST] [--cert NAME] [--domain DOMAIN]
 用法：bash xrayctl.sh wizard relay TAG --exit-link FILE
 用法：bash xrayctl.sh wizard route TAG OUTBOUND
 用法：bash xrayctl.sh wizard exit-source TAG IP[/CIDR]
@@ -4703,6 +4818,8 @@ HELP
 用法：bash xrayctl.sh wizard repair [--version TAG] [--archive ZIP --sha256 HEX]
 
 菜单 9 根据现有配置推荐下一步。create 可在已管理的 Xray 上增设节点，init 用于初始配置。
+独立节点和线路机用 --listen 指定一个本机 IPv4 或 IPv6。用 edit TAG --listen IP 切换客户端入站。
+node 的 --host 设置连接地址，--domain 设置客户端入站 TLS 证书域名，保留原有连接 IP。
 create relay 用 --outbound 指定已有落地机出站，与导入链接或上游文件的选项互斥。
 省略上游时会阻断此入口的流量，稍后可用 route TAG OUTBOUND 选择已有出站，或用 relay 导入链接。
 导入原生 WireGuard 链接后，请在落地机登记回传链接。IP 地址将绑定为出口，域名默认走 IPv4。
@@ -4723,6 +4840,8 @@ HELP
      [--wireguard-peer-link LINK | --wireguard-peer-key KEY]
 
 安装内核后，在初始配置上任选一种模板。
+standalone 和 relay 的客户端入站用 --listen 绑定一个具体的本机 IPv4 或 IPv6，默认 127.0.0.1。
+入站仅接受该 IP 上的连接。--host 可填同版本 IP 或域名。此设置不改变上游和出口。
 standalone 创建入站，沿用默认直连出站。add 选项见 help add。
 relay 创建入站和上游出站，只将该入站的流量发往上游。
       --upstream 接受权限不宽于 600 的原生出站 JSON，普通 SOCKS 上游须经加密隧道。
@@ -4773,19 +4892,24 @@ HELP
         add)
             cat <<'HELP'
 用法：bash xrayctl.sh add TAG --json FILE [--host HOST] [--disabled]
-用法：bash xrayctl.sh add TAG --protocol PROTOCOL [--port PORT] [--listen IP] [--user NAME] [--disabled]
+用法：bash xrayctl.sh add TAG --protocol PROTOCOL [--port PORT] [--listen IP] [--host HOST] [--user NAME] [--disabled]
 
+--listen 绑定一个具体的本机 IPv4 或 IPv6，仅接受该 IP 上的连接。默认 127.0.0.1，端口默认 443。
+客户端入站不接受 0.0.0.0、:: 或 IPv4 映射的 IPv6。IPv6 直接填写，无需方括号。
+分享链接默认使用监听 IP，回环 TLS 默认用证书域名。--host 可指定同版本 IP 或域名。
+用 --json 导入客户端节点时，在文件内设置 listen。Unix 套接字不受 IP 选择影响。
 VLESS、Trojan、VMess TLS 需要 --cert NAME --domain DOMAIN。
 传输层用 --transport {raw|ws|grpc}，VLESS 另支持 xhttp。
 WS 和 XHTTP 可用 --path PATH（以 / 开头），gRPC 可用 --service-name NAME（默认节点名）。
---vision 适用于 VLESS RAW。REALITY 使用 --security reality --target TLS_DOMAIN[:PORT] --host HOST，自动启用 Vision。
+--vision 适用于 VLESS RAW。REALITY 使用 --security reality --target TLS_DOMAIN[:PORT]，自动启用 Vision。
 Shadowsocks 2022 使用 --protocol shadowsocks，自动生成服务器密钥和用户密钥。
 SOCKS5、HTTP 客户端入站模板只支持原生明文代理，默认监听回环。在可信网络使用其他地址时需 --allow-cleartext。
-监听地址默认 127.0.0.1，端口默认 443。可用 --host HOST 设置连接链接中的服务器地址。
 HELP
             ;;
         edit)
             printf '%s\n' '用法：bash xrayctl.sh edit TAG [--json FILE] [--host HOST] [--port PORT] [--listen IP] [--path PATH] [--service-name NAME] [--allow-cleartext]' \
+                '客户端入站用 --listen 绑定单个本机 IPv4 或 IPv6，并同步更新链接地址。NAT 或域名请同时指定 --host。' \
+                '仅修改 --host 不会改变监听 IP。连接 IP 与监听 IP 须同为 IPv4 或同为 IPv6。' \
                 '将明文 SOCKS5 或 HTTP 代理移出回环地址时，需用 --allow-cleartext 确认使用可信网络。'
             ;;
         info) printf '用法：bash xrayctl.sh info TAG [--show-secret]\n' ;;
@@ -5123,6 +5247,8 @@ menu_validate_field() (
         probe) require_probe_url "$2" ;;
         json) load_private_json "$2" >/dev/null ;;
         listen) require_ip "$2" ;;
+        client-ip) require_client_ip "$2" ;;
+        client-host) require_client_host "$3" "$2" ;;
         connect|advertise)
             [[ $1 == advertise && $2 == localhost ]] || wireguard_host_valid "$2" || die '请输入有效的 IP 或域名'
             ;;
@@ -5327,14 +5453,15 @@ menu_local_ip_rows() {
 }
 
 menu_pick_local_ip() {
-    local destination=$1 purpose=$2 interfaces candidate device family scope description rows=
+    local destination=$1 purpose=$2 filter=${3:-} interfaces candidate device family scope description rows=
     if ! interfaces=$(LC_ALL=C ip -o address show up 2>/dev/null); then
         print_error '无法读取本机网卡地址。'
         return 3
     fi
     while IFS=$'\t' read -r candidate device family scope; do
         [[ -n $candidate ]] || continue
-        if [[ $purpose != listen && $scope != global ]]; then continue; fi
+        if [[ -n $filter && $filter != "$family" ]]; then continue; fi
+        if [[ $purpose != listen && $purpose != client-ip && $scope != global ]]; then continue; fi
         if [[ $purpose == tunnel ]] && ! private_network_prefix "$candidate" >/dev/null; then continue; fi
         description="$family · $device"
         if [[ $scope == host ]]; then description+=' · 仅本机'; fi
@@ -5360,20 +5487,29 @@ menu_pick_local_ip() {
 }
 
 menu_read_local_address() {
-    local prompt=$1 purpose=$3 entered selected
+    local prompt=$1 purpose=$3 entered selected filter
     local -n result_address=$2
     while :; do
-        menu_text '[i] 查询并选择本机 IP，也可直接输入地址。' 0 ''
+        filter=
+        if [[ $purpose == client-ip ]]; then
+            menu_text '绑定一个本机 IP。输入 4 选 IPv4，6 选 IPv6，i 查看全部，也可直接填 IP。' 0 ''
+        else
+            menu_text '[i] 查询并选择本机 IP，也可直接输入地址。' 0 ''
+        fi
         menu_read "$prompt" --remember entered || return 1
-        if [[ $entered != i && $entered != I ]]; then
-            if [[ -n $entered && ! ( $entered == 0 && ${4:-} == zero ) ]]; then
-                menu_validate_field "$purpose" "$entered" || continue
+        if [[ $purpose == client-ip && $entered == [46] ]]; then
+            filter=IPv$entered
+        elif [[ $entered != i && $entered != I ]]; then
+            if [[ -n $entered && ! ( $entered == 0 && ( ${4:-} == zero || $purpose == client-* ) ) ]]; then
+                menu_validate_field "$purpose" "$entered" "${4:-}" || continue
             fi
             result_address=$entered
             return 0
+        elif [[ $purpose == client-host ]]; then
+            if [[ $4 == *:* ]]; then filter=IPv6; else filter=IPv4; fi
         fi
-        if menu_pick_local_ip selected "$purpose"; then
-            menu_validate_field "$purpose" "$selected" || continue
+        if menu_pick_local_ip selected "$purpose" "$filter"; then
+            menu_validate_field "$purpose" "$selected" "${4:-}" || continue
             printf '已选择本机 IP %s。\n' "$selected"
             result_address=$selected
             return 0
@@ -5381,6 +5517,22 @@ menu_read_local_address() {
             case $? in 2|3) ;; *) return 1 ;; esac
         fi
     done
+}
+
+menu_client_host() {
+    local -n client_host=$1
+    local ip=$2
+    menu_read_local_address "客户端连接地址（同版本 IP 或域名，0 返回）[$ip]：" client_host client-host "$ip" || return 1
+    client_host=${client_host:-$ip}
+}
+
+menu_client_summary() {
+    local ip=$1 host=$2 family=IPv4
+    if [[ $ip == *:* ]]; then family=IPv6; fi
+    printf '客户端入站仅使用 %s，绑定 %s，链接地址 %s。\n' "$family" "$ip" "$host"
+    if deployment_domain_valid "$host"; then
+        printf '请确认该域名指向此入口，避免客户端解析到其他 IP。\n'
+    fi
 }
 
 menu_show_local_ips() {
@@ -5455,30 +5607,23 @@ menu_add_protocol() {
     menu_screen '节点设置'
     if menu_read_new_tag name '节点名' inbounds node1; then :; else [[ $? == 2 ]]; return; fi
     menu_read_field port '端口 [443]：' port 443 || return 1
-    menu_read_local_address '监听地址 [127.0.0.1]：' address listen || return 1
+    menu_read_local_address '客户端监听 IP（0 返回）[127.0.0.1]：' address client-ip || return 1
+    [[ $address != 0 ]] || return 0
     address=${address:-127.0.0.1}
     args=(--protocol "$protocol" --port "$port" --listen "$address")
     case "$protocol/$security" in
         vless/reality)
             menu_read_field target 'REALITY 目标 TLS 域名（可附端口，留空返回）：' target || return 1
             [[ -n $target ]] || return 0
-            menu_read_local_address '客户端连接的服务器域名或 IP（留空返回）：' host connect || return 1
-            [[ -n $host ]] || return 0
-            args+=(--security reality --target "$target" --host "$host")
+            args+=(--security reality --target "$target")
             ;;
-        shadowsocks/*)
-            menu_read_local_address '用于生成链接的服务器域名或 IP（可留空）：' host advertise || return 1
-            [[ -z $host ]] || args+=(--host "$host")
-            ;;
+        shadowsocks/*) ;;
         socks/*|http/*)
             if ! ip_is_loopback "$address"; then
                 menu_confirm '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
                 [[ $answer == yes ]] || return 0
                 args+=(--allow-cleartext)
             fi
-            menu_read_local_address '用于生成链接的地址（可留空）：' host advertise || return 1
-            if [[ -z $host ]] && ip_is_loopback "$address"; then host=$address; fi
-            [[ -z $host ]] || args+=(--host "$host")
             ;;
         *)
             menu_tls_transport "$protocol" no transport_args "$preset" || {
@@ -5496,6 +5641,12 @@ menu_add_protocol() {
             args+=("${transport_args[@]}" --cert "$cert" --domain "$domain")
             ;;
     esac
+    if ! client_uses_local_tls "$address" "$domain"; then
+        menu_client_host host "$address" || return 1
+        [[ $host != 0 ]] || return 0
+        args+=(--host "$host")
+    fi
+    menu_client_summary "$address" "${host:-$domain}"
     menu_confirm '确认创建？[yes/N]：' answer || return 1
     if [[ $answer == yes ]]; then
         menu_deploy_wizard add "$name" "$protocol" "${host:-$domain}" "${args[@]}"
@@ -5548,8 +5699,9 @@ menu_list_rows() {
     local subject=$1 headers filter input=''
     case $subject in
         节点)
-            headers='["节点", "协议", "监听地址", "端口", "状态"]'
-            filter='.[] | [.tag, .protocol, .listen, .port, (.enabled | status)]'
+            headers='["节点", "协议", "地址族", "监听地址", "端口", "状态"]'
+            filter='.[] | [.tag, .protocol, ({"ipv4":"IPv4","ipv6":"IPv6","wildcard":"通配","mapped":"映射"}[.listen_family] // "—"),
+                           .listen, .port, (.enabled | status)]'
             ;;
         用户)
             headers='["用户", "状态"]'
@@ -6179,9 +6331,9 @@ menu_node_rows() {
                      else true end)
             | select($scope == "all" or (try (user_field | true) catch false))
             | select($scope != "add-user" or (user_field as $field | (.settings[$field] | user_index($login)) == null)))
-        | .tag as $tag
+        | .tag as $tag | (.listen // "0.0.0.0") as $ip
         | [$tag, "\($tag) · \(.protocol // "未知")",
-           "\(.listen // "0.0.0.0"):\(.port // "—") · \(if ($disabled | index($tag)) == null then "启用" else "禁用" end)"]
+           "\(if ($ip | contains(":")) then "[\($ip)]" else $ip end):\(.port // "—") · \(if ($disabled | index($tag)) == null then "启用" else "禁用" end)"]
         | map(gsub("[[:cntrl:]]"; "?")) | @tsv
     ' -r --argjson offset "$offset" --argjson limit "$limit" --arg scope "$scope" --arg login "$login" "$STATE"
 }
@@ -6394,17 +6546,39 @@ menu_node_edit() {
 }
 
 menu_node_edit_field() {
-    local field=$1 tag=$2 value prompt host answer
+    local field=$1 tag=$2 value prompt host answer client_ip=
     local -a edit_options=()
     menu_screen "编辑节点 · $tag"
+    if [[ $field == host || $field == listen ]]; then
+        client_ip=$(node_client_listen "$tag") || return 1
+    fi
     case "$field" in
-        host) menu_read_local_address '客户端可访问的 IP 或域名（留空取消）：' value advertise || return 1 ;;
+        host)
+            if [[ -n $client_ip ]]; then
+                menu_read_local_address '客户端可访问的同版本 IP 或域名（留空取消）：' value client-host "$client_ip" || return 1
+                [[ $value != 0 ]] || return 0
+            else
+                menu_read_local_address '客户端可访问的 IP 或域名（留空取消）：' value advertise || return 1
+            fi
+            ;;
         listen)
-            menu_read_local_address '新的监听 IP（留空取消）：' value listen || return 1
+            if [[ -n $client_ip ]]; then
+                menu_read_local_address '新的客户端监听 IP（留空取消）：' value client-ip || return 1
+                [[ -n $value && $value != 0 ]] || return 0
+            else
+                menu_read_local_address '新的监听 IP（留空取消）：' value listen || return 1
+            fi
             if [[ -n $value ]] && node_cleartext_needs_confirmation "$tag" "$value"; then
                 menu_confirm '只在可信网络中使用明文代理？[yes/N]：' answer || return 1
                 [[ $answer == yes ]] || return 0
                 edit_options+=(--allow-cleartext)
+            fi
+            if [[ -n $client_ip ]]; then
+                menu_client_host host "$value" || return 1
+                [[ $host != 0 ]] || return 0
+                menu_wizard_change "节点 $tag 将从 $client_ip 改为仅监听 $value，链接地址为 $host。请重新导出客户端链接。Xray 可能短暂重启。" \
+                    edit "$tag" --listen "$value" --host "$host" "${edit_options[@]}"
+                return
             fi
             ;;
         cert)
@@ -7155,7 +7329,7 @@ menu_read_certificate_files() {
 
 # Certificate management and the node wizard use the same issuance and import path.
 menu_manage_certificate() {
-    local mode=$1 domain=${2:-} tag=${3:-} title question packages answer status=0
+    local mode=$1 domain=${2:-} tag=${3:-} domain_option=${4:---host} title question packages answer status=0
     local cert_name='' email='' chain='' key='' output=${menu_output:-/dev/stdout}
     local -a needed=()
     case $mode in
@@ -7200,7 +7374,7 @@ menu_manage_certificate() {
         {
             printf '域名 %s 的证书已保存为 %s。可用 6 → 1 查看。\n' "$domain" "$cert_name"
             if [[ -n $tag ]]; then
-                "$BASH" "$SCRIPT_PATH" wizard node "$tag" --host "$domain" --cert "$cert_name"
+                "$BASH" "$SCRIPT_PATH" wizard node "$tag" "$domain_option" "$domain" --cert "$cert_name"
             fi
         } </dev/null >> "$output" 2>&1
     ) || status=$?
@@ -7359,7 +7533,7 @@ menu_read_exit_link() {
 
 menu_deploy_role() (
     local role=$1 protocol=$2 security=${3:-tls} preset=${4:-} title default_name selection name port listen source= domain= version=
-    local target host result
+    local target host= result
     local cert_mode=none cert_name= email= cert_chain= cert_key= answer packages install_needed=no exit_link= deferred_relay=no
     local upstream_protocol='' upstream_host='' upstream_port='' upstream_user=''
     local wireguard_relay_key= wireguard_exit_key= wireguard_endpoint= wireguard_host= wireguard_slot=
@@ -7461,8 +7635,8 @@ menu_deploy_role() (
         case "$protocol" in
             socks|http) listen=127.0.0.1 ;;
             *)
-                menu_read_local_address '客户端入站监听地址 [0.0.0.0]：' listen listen || return 1
-                listen=${listen:-0.0.0.0}
+                menu_read_local_address '客户端入站监听 IP（留空或 0 返回）：' listen client-ip || return 1
+                [[ -n $listen && $listen != 0 ]] || return 0
                 ;;
         esac
     fi
@@ -7471,24 +7645,26 @@ menu_deploy_role() (
         menu_read_field port '监听端口 [443]：' port 443 || return 1
         menu_read_field target 'REALITY 目标 TLS 域名（可附端口，留空返回）：' target || return 1
         [[ -n $target ]] || return 0
-        menu_read_local_address '客户端连接的服务器域名或 IP（留空返回）：' host connect || return 1
-        [[ -n $host ]] || return 0
-        node_args+=(--security reality --target "$target" --host "$host")
+        node_args+=(--security reality --target "$target")
     elif [[ $protocol == shadowsocks ]]; then
         menu_read_field port '监听端口 [443]：' port 443 || return 1
-        if ip_is_loopback "$listen"; then
-            menu_read_local_address "客户端连接的服务器域名或 IP [$listen]：" host advertise || return 1
-            host=${host:-$listen}
-        else
-            menu_read_local_address '客户端连接的服务器域名或 IP（留空返回）：' host advertise || return 1
-            [[ -n $host ]] || return 0
-        fi
-        node_args+=(--host "$host")
     elif [[ $protocol == socks || $protocol == http ]]; then
         local default_port=1080
         if [[ $protocol == http ]]; then default_port=8080; fi
-        menu_read_field port "监听端口 [$default_port]：" port "$default_port" || return 1
-        if [[ $role != exit ]]; then node_args+=(--host "$listen"); fi
+        if [[ $role == exit ]]; then
+            menu_read_field port "监听端口 [$default_port]：" port "$default_port" || return 1
+        else
+            while :; do
+                menu_read "本机 $listen 监听端口 [$default_port]（v4 / v6 切换回环 IP，0 返回）：" --remember port || return 1
+                case ${port,,} in
+                    v4) listen=127.0.0.1 ;;
+                    v6) listen=::1 ;;
+                    0) return 0 ;;
+                    *) port=${port:-$default_port}; menu_validate_field port "$port" && break ;;
+                esac
+            done
+            host=$listen
+        fi
     elif [[ $protocol != wireguard ]]; then
         if [[ $role != exit ]]; then
             menu_tls_transport "$protocol" yes transport_args "$preset" || {
@@ -7533,6 +7709,12 @@ menu_deploy_role() (
         done
     fi
 
+    if [[ $role != exit && -z $host ]] && ! client_uses_local_tls "$listen" "$domain"; then
+        menu_client_host host "$listen" || return 1
+        [[ $host != 0 ]] || return 0
+        node_args+=(--host "$host")
+    fi
+
     menu_screen '部署预览'
     packages=$(deployment_packages "$cert_mode" "$install_needed") || return 1
     if [[ -n $packages ]]; then
@@ -7553,9 +7735,11 @@ menu_deploy_role() (
         printf '部署完成后将显示落地机 WireGuard 配对链接。\n'
     else
         printf '将创建节点 %s，监听 %s 的 TCP %s 端口。\n' "$name" "$listen" "$port"
-        if [[ -n ${host:-$domain} ]]; then printf '客户端连接地址 %s。\n' "${host:-$domain}"; fi
         if [[ $role == exit ]]; then
+            if [[ -n $domain ]]; then printf '客户端连接地址 %s。\n' "$domain"; fi
             printf '仅转发来自线路机来源 %s 的流量。\n' "$source"
+        else
+            menu_client_summary "$listen" "${host:-$domain}"
         fi
         if [[ $role == exit && $protocol == socks ]]; then
             printf '认证方式为 SOCKS5 账号密码。请确保线路机经已有加密隧道访问该端口。\n'
@@ -7656,7 +7840,7 @@ menu_deploy_role() (
             printf '%s\n' '请在节点进度页启动 Xray 服务。'
         fi
     fi
-    menu_deployed_connection "$name" "$protocol" "$domain" "$role"
+    menu_deployed_connection "$name" "$protocol" "${host:-$domain}" "$role"
     if [[ $upstream_protocol == wireguard ]]; then
         upstream_tag=$(jq -r --arg tag "$name" '.wizard_upstreams[$tag] // "upstream"' -- "$STATE") || return 1
         if pairing_link=$("$BASH" "$SCRIPT_PATH" wireguard relay-link "$upstream_tag"); then
@@ -8097,7 +8281,7 @@ def wizard_facts($state):
   | ($state.disabled_users[$tag] // []) as $disabled_users
   | ([try (user_field as $field | .settings[$field][] | user_name | select(type == "string" and (test("[[:cntrl:]]") | not)) |
            . as $name | select(($disabled_users | index($name)) == null)) catch empty]) as $users
-  | {tag: $tag, role: $role, protocol: (.protocol // ""), listen: (.listen // "0.0.0.0"), port,
+  | {tag: $tag, role: $role, protocol: (.protocol // ""), listen: (.listen // "0.0.0.0"), listen_family: listen_family, port,
      enabled: $enabled, transport: (.streamSettings | stream_network), security: (.streamSettings.security // "none" | ascii_downcase),
      host: ($state.advertise[$tag] // ""), user: (first($users[] | select(. == "default")) // $users[0] // ""),
      route: $route, route_kind: $actual_kind, route_scoped: ($first.inboundTag == [$tag]),
@@ -8251,7 +8435,7 @@ wizard_node_status() {
     security=${wizard_fields[4]}
     host=${wizard_fields[5]}
     if [[ -n $host ]]; then
-        if wireguard_host_valid "$host" || [[ $host == localhost ]]; then host_status=ready
+        if wireguard_link_host_valid "$host" || [[ $host == localhost ]]; then host_status=ready
         else host_status=invalid
         fi
     fi
@@ -8459,11 +8643,15 @@ menu_wizard_change() {
 }
 
 menu_wizard_certificate() {
-    local tag=$1 current=$2 domain choice cert domain_prompt=节点域名
+    local tag=$1 current=$2 domain choice cert domain_prompt=节点域名 domain_option=--host
     menu_screen '配置 TLS 证书'
     if [[ ${3:-} == exit ]]; then
         menu_exit_address_hint tls
         domain_prompt='落地机 TLS 域名'
+    elif [[ -n $current ]]; then
+        domain_option=--domain
+        current=$(node_tls_name "$tag") || return 1
+        domain_prompt='证书域名（保留连接地址）'
     fi
     menu_read_field domain "$domain_prompt${current:+ [$current]}（0 返回）：" domain "$current" zero || return 1
     [[ -n $domain ]] || return 0
@@ -8476,10 +8664,10 @@ menu_wizard_certificate() {
         1)
             menu_pick_certificate cert domain editable || { [[ $? == 2 ]]; return; }
             menu_wizard_change "节点 $tag 将使用为域名 $domain 选中的证书。应用时 Xray 可能短暂重启。" \
-                wizard node "$tag" --host "$domain" --cert "$cert"
+                wizard node "$tag" "$domain_option" "$domain" --cert "$cert"
             ;;
-        2) menu_manage_certificate import "$domain" "$tag" ;;
-        3) menu_manage_certificate issue "$domain" "$tag" ;;
+        2) menu_manage_certificate import "$domain" "$tag" "$domain_option" ;;
+        3) menu_manage_certificate issue "$domain" "$tag" "$domain_option" ;;
     esac
 }
 
@@ -8596,6 +8784,7 @@ menu_wizard_do() {
     user=${fields[4]} upstream=${fields[5]} suggested=${fields[6]} link=${fields[7]}
     case "$operation" in
         check) ;;
+        listen) menu_node_edit_field listen "$tag" ;;
         port)
             menu_screen '修改端口'
             menu_read_field value "节点 $tag 的新端口（当前 $port，留空返回）：" port || return 1
@@ -8605,7 +8794,7 @@ menu_wizard_do() {
             fi
             ;;
         host)
-            if [[ $security == tls ]]; then menu_wizard_certificate "$tag" "$host" "$role"; return; fi
+            if [[ $security == tls && $role == exit ]]; then menu_wizard_certificate "$tag" "$host" "$role"; return; fi
             menu_screen '设置连接地址'
             if [[ $role == exit ]]; then
                 menu_exit_address_hint "$protocol"
@@ -8617,7 +8806,10 @@ menu_wizard_do() {
                     address_purpose=wireguard
                 fi
             fi
-            menu_read_local_address "$address_prompt${host:+ [当前 $host]}（留空返回）：" value "$address_purpose" || return 1
+            if [[ $role != exit ]]; then address_purpose=client-host; fi
+            menu_read_local_address "$address_prompt${host:+ [当前 $host]}（留空返回）：" value "$address_purpose" \
+                "$(jq -r .listen <<< "$node")" || return 1
+            [[ $value != 0 ]] || return 0
             if [[ -n $value ]]; then
                 menu_wizard_change "只更新节点 $tag 的对外地址为 $value，后续使用此地址导出链接。" \
                     wizard node "$tag" --host "$value"
@@ -8703,6 +8895,9 @@ menu_wizard_settings() {
     if jq -e '.security == "tls"' <<< "$node" >/dev/null; then
         choices+=("配置 TLS 证书|menu_wizard_do cert $tag $role")
     fi
+    if [[ $role != exit ]]; then
+        choices+=("绑定客户端入站 IP（仅 IPv4 或仅 IPv6）|menu_wizard_do listen $tag $role")
+    fi
     choices+=('本机 IPv6（影响整台机器）|menu_ipv6')
     menu_page "配置 $tag" '返回' --step --guide '选择要单独修改的项目。确认后才会应用。' "${choices[@]}" || [[ $? == 2 ]]
 }
@@ -8756,7 +8951,7 @@ menu_wizard_progress() {
     local -a data
     mapfile -t data < <(jq -r '[.protocol, .listen, (.port // ""), .transport, .security, .host,
         .certificate, .listener, .route, .route_kind, .upstream, .upstream_protocol, .pairing, .source,
-        .host_status, .suggested_upstream, .wireguard_mode]
+        .host_status, .suggested_upstream, .wireguard_mode, .listen_family]
         | .[] | tostring | gsub("[[:cntrl:]]"; "?")' <<< "$node")
     local protocol=${data[0]} listen=${data[1]} security=${data[4]} address=${data[5]}
     local cert=${data[6]} listener=${data[7]} route=${data[8]} kind=${data[9]} upstream=${data[10]} upstream_protocol=${data[11]}
@@ -8789,6 +8984,14 @@ menu_wizard_progress() {
     esac
     menu_wizard_host_guide "$host_state"
     menu_wizard_row 入站 "$protocol / $transport，$listen 端口 ${port:-待配置}，$node_status"
+    if [[ $role != exit ]]; then
+        case ${data[17]} in
+            ipv4) menu_wizard_row 地址族 '仅 IPv4' ;;
+            ipv6) menu_wizard_row 地址族 '仅 IPv6' ;;
+            wildcard) menu_wizard_row 地址族 '通配监听，尚未绑定单个 IP' ;;
+            mapped) menu_wizard_row 地址族 'IPv4 映射地址，请改为直接绑定 IP' ;;
+        esac
+    fi
     if [[ ${data[14]} == invalid ]]; then address="地址无效（$address）"; fi
     menu_wizard_row 地址 "${address:-待配置}"
     if [[ $security == tls ]]; then menu_wizard_row 证书 "$cert_status"; fi
@@ -8845,7 +9048,9 @@ menu_wizard_node() {
         route=${fields[5]}/${fields[6]} suggested=${fields[7]} enabled=${fields[8]} pairing=${fields[9]} link=${fields[10]}
         service_state=$(jq -r .service <<< "$host_state") || return 1
         config=$(jq -r .config <<< "$host_state") || return 1
-        if [[ $security == tls && $cert != ready && $cert != unchecked ]]; then
+        if [[ $role != exit ]] && jq -e '.listen_family | IN("wildcard","mapped")' <<< "$facts" >/dev/null; then
+            operation=listen next='绑定客户端入站 IP'
+        elif [[ $security == tls && $cert != ready && $cert != unchecked ]]; then
             operation=cert next='配置证书和域名'
         elif [[ $enabled != true ]]; then
             operation=enable next='启用节点'

@@ -37,6 +37,12 @@ service() {
 service_active() { :; }
 service_healthy() { :; }
 systemctl() { :; }
+ip() {
+    [[ $* == '-o address show up' ]] || return 1
+    printf '%s\n' '2: eth0 inet 192.0.2.8/24 scope global eth0' \
+        '2: eth0 inet6 2001:db8::7/64 scope global tentative' \
+        '2: eth0 inet6 2001:db8::8/64 scope global'
+}
 certificate_install_automation() { touch "$D/enabled"; }
 certbot() {
     local domain='' lineage='' live
@@ -88,6 +94,13 @@ if [[ $1 == setup ]]; then initial_state > "$STATE"; render_state "$STATE" > "$C
 else main "$@"; fi
 STUB
 cli() { bash "$fixture" "$@"; }
+reject() {
+    cp "$root/base/state.json" "$root/original"
+    cp "$root/conf/config.json" "$root/running"
+    if cli "$@" > "$root/screen" 2>&1; then echo "Unexpected success: $*" >&2; exit 1; fi
+    cmp "$root/original" "$root/base/state.json"
+    cmp "$root/running" "$root/conf/config.json"
+}
 menu() {
     local rows=$1 cols=$2
     shift 2
@@ -116,6 +129,58 @@ visible_link() {
 }
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3 -subj /CN=site.test \
     -addext subjectAltName=DNS:site.test -keyout "$root/key.pem" -out "$root/cert.pem" 2>/dev/null
+cli setup
+for ip in 0.0.0.0 :: 0:0:0:0:0:0:0:0 ::ffff:192.0.2.1 0:0:0:0:0:FFFF:c000:201 ff02::1 255.255.255.255 192.0.2.0/24; do
+    reject init standalone bad --protocol shadowsocks --listen "$ip"
+done
+reject init standalone bad --protocol shadowsocks --listen ::1 --host 127.0.0.1
+cli init standalone v4 --protocol shadowsocks --listen 192.0.2.8 >/dev/null
+cli add v6 --protocol vless --security reality --target site.test --listen 2001:db8::8 >/dev/null
+[[ $(cli url v4 default) == *'@192.0.2.8:443#'* ]]
+[[ $(cli url v6 default) == *'@[2001:db8::8]:443?'*'sni=site.test'* ]]
+cli list | jq -e 'map(.listen_family) == ["ipv4","ipv6"]' >/dev/null
+reject add bad --protocol socks --listen 192.0.2.8
+visible 'allow-cleartext'
+reject add bad --protocol shadowsocks --listen 192.0.2.8 --host '[2001:db8::1]'
+reject edit v4 --host ::1
+reject edit v6 --listen 0.0.0.0
+reject wizard node v6 --host 192.0.2.8
+cli info v4 --show-secret | jq 'del(.listen)' > "$root/inbound"
+reject add bad --json "$root/inbound"
+reject edit v4 --json "$root/inbound"
+cli info v4 --show-secret | jq '.listen="::1" | .port=8443' > "$root/inbound"
+reject edit v4 --json "$root/inbound" --host 192.0.2.8
+cli add imported --json "$root/inbound" --host ::1 >/dev/null
+[[ $(cli url imported default) == *'@[::1]:8443#'* ]]
+cli delete imported >/dev/null
+printf '%s\n' '{"protocol":"vless","listen":"@local","settings":{"decryption":"none","clients":[{"email":"demo","id":"00000000-0000-4000-8000-000000000001"}]}}' > "$root/inbound"
+cli add socket --json "$root/inbound" >/dev/null
+reject edit socket --listen ::
+cli delete socket >/dev/null
+cp "$root/conf/config.json" "$root/original"
+cli edit v6 --listen 192.0.2.9 --host 203.0.113.9 >/dev/null
+[[ $(cli url v6 default) == *'@203.0.113.9:443?'* ]]
+jq -e --slurpfile old "$root/original" '
+    .inbounds[0] == $old[0].inbounds[0] and
+    .inbounds[1] == ($old[0].inbounds[1] | .listen="192.0.2.9" | del(.streamSettings.sockopt))
+' "$root/conf/config.json" >/dev/null
+cli setup
+echo '{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}' > "$root/upstream"
+reject init relay bad --upstream "$root/upstream" --protocol shadowsocks --listen ::
+cli init relay entry --upstream "$root/upstream" --protocol shadowsocks --listen ::1 >/dev/null
+cli wizard inspect entry | jq -e '.listen_family=="ipv6" and .upstream=="upstream" and .host=="::1"' >/dev/null
+cp "$root/conf/config.json" "$root/relay"
+cli edit entry --listen 127.0.0.1 >/dev/null
+[[ $(cli url entry default) == *'@127.0.0.1:443#'* ]]
+jq -e --slurpfile old "$root/relay" '
+    $old[0].inbounds[0].streamSettings.sockopt.v6only == true and
+    . == ($old[0] | .inbounds[0].listen="127.0.0.1" | del(.inbounds[0].streamSettings))
+' "$root/conf/config.json" >/dev/null
+# Exit-side listeners and source restrictions keep their separate semantics.
+cli setup
+cli init exit landing --listen 10.50.0.2 --source 10.50.0.3 >/dev/null
+cli edit landing --listen 10.50.0.4 >/dev/null
+jq -e '.advertise.landing=="10.50.0.2" and .config.routing.rules[0].sourceIP==["10.50.0.3/32"]' "$root/base/state.json" >/dev/null
 cli setup
 cli init standalone demo --protocol socks --port 1080 --host 127.0.0.1 >/dev/null
 cli url demo default | tr -d '\n' > "$root/url"
@@ -250,5 +315,74 @@ if (( EUID == 0 )); then
     visible '已恢复旧配置'
     cmp "$root/old.json" "$root/conf/config.json"
     [[ ! -e $root/base/pending ]]
+    mv "$root/fail-restart" "$root/restart-fixed"
+    # An implicit TLS SNI must survive migration to an IPv6 literal.
+    cli edit tls-node --listen 2001:db8::8 >/dev/null
+    [[ $(cli url tls-node default) == *'@[2001:db8::8]:1082?'*'sni=site.test'*'host=site.test'* ]]
+    cli wizard node tls-node --host 2001:db8::9 >/dev/null
+    cli wizard node tls-node --domain site.test >/dev/null
+    [[ $(cli url tls-node default) == *'@[2001:db8::9]:1082?'*'sni=site.test'* ]]
+    cert=$(jq -r '.inbounds[2].streamSettings.tlsSettings.certificates[0].certificateFile | split("/")[-2]' "$root/conf/config.json")
+    cli add vm6 --protocol vmess --listen 2001:db8::10 --cert "$cert" --domain site.test --transport grpc >/dev/null
+    cli url vm6 default | cut -c9- | base64 -d | jq -e '.add=="2001:db8::10" and .sni=="site.test" and .net=="grpc"' >/dev/null
+    cli add trojan6 --protocol trojan --listen 2001:db8::11 --cert "$cert" --domain site.test --transport ws >/dev/null
+    [[ $(cli url trojan6 default) == *'@[2001:db8::11]:443?'*'sni=site.test'*'host=site.test'* ]]
+    cli add proxy6 --protocol http --listen ::1 --port 8888 >/dev/null
+    reject edit proxy6 --listen 192.0.2.8
+    visible 'allow-cleartext'
+    cli edit proxy6 --listen 192.0.2.8 --allow-cleartext >/dev/null
+    [[ $(cli url proxy6 default) == *'@192.0.2.8:8888' ]]
+    cli setup
+    menu 32 110 2 10 3 v6 1085 :: 6 1 192.0.2.8 '' yes 0 0 0 0
+    visible '必须绑定一个具体 IP'
+    visible '已选择本机 IP 2001:db8::8'
+    visible '必须同为 IPv4 或同为 IPv6'
+    visible '客户端入站仅使用 IPv6'
+    visible_link v6
+    [[ $(cli url v6 default) == *'@[2001:db8::8]:1085#'* ]]
+    mv "$root/empty-qr" "$root/qr-fixed"
+    mv "$root/fail-install" "$root/installed"
+    menu 32 110 2 9 1 1 0 0 0
+    [[ $(<"$root/encoded") == "$(cli url v6 default)" ]]
+    menu 32 110 2 4 1 2 4 1 '' yes 0 0 0
+    visible '已选择本机 IP 192.0.2.8'
+    [[ $(cli url v6 default) == *'@192.0.2.8:1085#'* ]]
+    cli setup
+    cp "$root/base/state.json" "$root/before-cancel"
+    menu 32 110 9 1 4 cancel 6 0 0 0 0 0
+    cmp "$root/before-cancel" "$root/base/state.json"
+    menu 32 110 9 1 8 web 0.0.0.0 4 1 /path 1086 site.test 3 1 '' yes 0 0 0 0
+    visible '必须绑定一个具体 IP'
+    visible '客户端入站仅使用 IPv4'
+    visible_link web
+    [[ $(cli url web default) == *'@192.0.2.8:1086?'*'sni=site.test'*'host=site.test'* ]]
+    # Model a pre-upgrade wildcard with an implicit TLS SNI and a custom socket option.
+    jq '.config.inbounds[0] |= (.listen="0.0.0.0" | del(.streamSettings.tlsSettings.serverName)
+        | .streamSettings.sockopt.tcpFastOpen=true) | .advertise.web="site.test"' \
+        "$root/base/state.json" > "$root/legacy"
+    cp "$root/legacy" "$root/base/state.json"
+    jq '.config' "$root/legacy" > "$root/conf/config.json"
+    menu 32 110 9 1 0 0 0
+    visible '通配监听'
+    cmp "$root/legacy" "$root/base/state.json"
+    menu 32 110 9 1 1 6 1 '' yes 0 0 0 0
+    [[ $(cli url web default) == *'@[2001:db8::8]:1086?'*'sni=site.test'* ]]
+    jq -e '.inbounds[0].streamSettings.sockopt == {tcpFastOpen:true,v6only:true}' "$root/conf/config.json" >/dev/null
+    cli setup
+    menu 32 110 9 1 2 local6 v6 1088 yes 0 0 0 0
+    [[ $(cli url local6 default) == *'@[::1]:1088' ]]
+    cli setup
+    menu 32 110 9 2 4 relay '' 6 1 1087 '' no 0 0 0 0
+    cmp "$root/before-cancel" "$root/base/state.json"
+    menu 32 110 9 2 4 relay '' 6 1 1087 '' yes 0 0 0 0
+    visible '客户端入站仅使用 IPv6'
+    visible_link relay
+    cli wizard inspect relay | jq -e '.role=="relay" and .listen=="2001:db8::8" and .route_kind=="blocked"' >/dev/null
+    cp "$root/base/state.json" "$root/before-edit"
+    touch "$root/fail-restart"
+    menu 32 110 9 2 2 7 4 1 '' yes 0 0 0 0
+    visible '已恢复旧配置'
+    cmp "$root/before-edit" "$root/base/state.json"
+    [[ ! -e $root/base/pending ]]
 fi
-echo 'Menu, Certbot and QR regression tests passed'
+echo 'Client IP, menu, Certbot and QR regression tests passed'
