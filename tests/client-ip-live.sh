@@ -9,9 +9,10 @@ new_workdir
 BASE=$WORK CONF_DIR=$WORK CONFIG=$WORK/server.json STATE=$WORK/state.json
 BACKUPS=$WORK/backups JOURNAL=$WORK/pending UPDATE_JOURNAL=$WORK/update
 pids=()
+declare -A landing_pids=()
 cleanup() {
     local pid result=$?
-    for pid in "${pids[@]}" "${server_pid:-}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}" "${landing_pids[@]}" "${server_pid:-}"; do kill "$pid" 2>/dev/null || true; done
     wait || true
     if (( result )); then tail -n 18 "$WORK"/*.log >&2 || true; fi
     rm -rf -- "$WORK"
@@ -22,10 +23,10 @@ service_active() { return 1; }
 validate_config() { "$CORE" run -test -c "$1" >/dev/null; }
 
 # Reserve distinct ephemeral ports that are free on both loopbacks.
-read -r web socks v4 v6 shared local4 local6 xhttp grpc standalone6 client6 < <(python3 - <<'PY'
+read -r web socks v4 v6 shared local4 local6 xhttp grpc standalone6 client6 east west wg1 wg2 wg_port < <(python3 - <<'PY'
 import errno, socket
 ports, sockets = [], []
-while len(ports) < 11:
+while len(ports) < 15:
     s = socket.socket()
     s.bind(('127.0.0.1', 0))
     port = s.getsockname()[1]
@@ -38,7 +39,9 @@ while len(ports) < 11:
         raise
     sockets.extend([s, v])
     ports.append(port)
-print(*ports)
+udp = socket.socket(type=socket.SOCK_DGRAM)
+udp.bind(('127.0.0.1', 0))
+print(*ports, udp.getsockname()[1])
 PY
 )
 # A dual-stack IP check site. Each response reports the actual TCP peer.
@@ -91,6 +94,11 @@ start_server() {
     | select(any(.outbounds[]; .tag == $out and .sendThrough == "192.0.2.8"))
     | (.inbounds[] | select(.tag == "web4").listen) = "127.0.0.2"
     | (.outbounds[] | select(.tag == $out).sendThrough) = "127.0.0.2"
+    # Stand in for DNS on the two TLS links. Keep the original SNI and CA checks.
+    | (.outbounds[] | select(.tag == "east" or .tag == "east2").settings.servers[0].address) = "127.0.0.1"
+    # Two relay source addresses on the same physical loopback.
+    | (.outbounds[] | select(.tag == "east2").sendThrough) = "127.0.0.2"
+    | (.outbounds[] | select(.tag == "west").settings.address) = "127.0.0.1"
     | (.outbounds[] | select(.protocol == "freedom").settings.finalRules) += [
         {action:"allow", network:"tcp", ip:["127.0.0.1/32","::1/128"], port:$port}, {action:"block"}]
     | if $phase == "bound" then .dns.hosts["dual.test"] = ["::1","127.0.0.1"] else . end
@@ -113,7 +121,7 @@ for tag in "${!ports[@]}"; do
 done
 
 wait_ready() {
-    python3 - "$v4" "$v6" "$web" "$socks" "${ports[@]}" <<'PY'
+    python3 - "$v4" "$v6" "$web" "$socks" "${ports[@]}" "$@" <<'PY'
 import socket, sys, time
 v4, v6, *other = map(int, sys.argv[1:])
 for port in [v4, v6, *other]:
@@ -168,4 +176,157 @@ for pair in 'node4 [::1]' 'web4 [::1]' 'direct6 127.0.0.1'; do
         exit 1
     fi
 done
-echo 'Xray IP checks passed (Shadowsocks 2022, XHTTP TLS, gRPC TLS, direct and relay)'
+
+# Two independent Xray exits with distinct source IPs as seen by the HTTP server.
+start_landing() {
+    local name=$1 port=$2 ip=$3
+    local STATE=$WORK/$name-state.json CONFIG=$WORK/$name-server.json
+    shift 3
+    initial_state > "$STATE"
+    render_state "$STATE" > "$CONFIG"
+    configure_role exit "$name" --listen 127.0.0.1 --source 127.0.0.1 --port "$port" --cert live --domain site.test "$@"
+    node_url url "$name" default > "$WORK/$name.link"
+    run_landing "$name" "$ip"
+}
+run_landing() {
+    local name=$1 ip=$2
+    jq --arg ip "$ip" --argjson port "$web" '
+        (.outbounds[] | select(.protocol == "freedom")) |=
+          (.sendThrough = $ip | .settings.finalRules = [
+            {action:"allow", network:"tcp", ip:["127.0.0.1/32"], port:$port}, {action:"block"}])
+    ' "$WORK/$name-server.json" > "$WORK/$name.json"
+    "$CORE" run -c "$WORK/$name.json" >>"$WORK/$name.log" 2>&1 &
+    landing_pids[$name]=$!
+}
+start_landing east "$east" 127.0.0.3 --socks-tls --source 127.0.0.2
+start_landing west "$west" 127.0.0.4
+node_outbound add east --exit-link "$WORK/east.link"
+node_outbound add west --exit-link "$WORK/west.link"
+wizard_configure_command route node6 east
+wizard_configure_command route web6 east
+wizard_configure_command route direct6 west
+for phase in shared switched removed; do
+    kill "$server_pid"
+    wait "$server_pid" || true
+    server_pid=
+    case $phase in
+        shared) expected=127.0.0.3 ;;
+        switched) wizard_configure_command route node6 west; expected=127.0.0.4 ;;
+        removed) node_outbound remove-upstream west ;;
+    esac
+    start_server "$phase"
+    wait_ready
+    check_ip web6 127.0.0.1 127.0.0.3
+    if [[ $phase == removed ]]; then
+        for tag in node6 direct6; do
+            if wizard_probe_http_request "http://127.0.0.1:$web/" "${ports[$tag]}" 2 3 >/dev/null 2>&1; then
+                echo "Unexpected fallback after removing the exit for $tag" >&2
+                exit 1
+            fi
+            echo "$tag blocked after removing west"
+        done
+    else
+        check_ip node6 127.0.0.1 "$expected"
+        check_ip direct6 127.0.0.1 127.0.0.4
+    fi
+done
+
+# Two distinct relay IPs enter one SOCKS5 + TLS exit. Revoke just the second,
+# then the last one, then restore one. The client and relay configs stay put.
+kill "$server_pid"
+wait "$server_pid" || true
+server_pid=
+node_outbound add east2 --exit-link "$WORK/east.link"
+wizard_configure_command route node6 east2
+start_server sources
+wait_ready "$east"
+change_east_sources() {
+    local STATE=$WORK/east-state.json CONFIG=$WORK/east-server.json
+    wizard_configure_command relays "$1" east "${@:2}"
+    kill "${landing_pids[east]}"
+    wait "${landing_pids[east]}" || true
+    unset 'landing_pids[east]'
+    run_landing east 127.0.0.3
+    wait_ready "$east"
+}
+check_blocked() {
+    if wizard_probe_http_request "http://127.0.0.1:$web/" "${ports[$1]}" 2 3 >/dev/null 2>&1; then
+        echo "Unexpected forwarding for revoked relay $1" >&2
+        exit 1
+    fi
+    echo "$1 blocked by exit source rules"
+}
+check_ip web6 127.0.0.1 127.0.0.3
+check_ip node6 127.0.0.1 127.0.0.3
+change_east_sources remove 127.0.0.2 --yes
+check_ip web6 127.0.0.1 127.0.0.3
+check_blocked node6
+change_east_sources remove 127.0.0.1 --yes
+check_blocked web6
+check_blocked node6
+change_east_sources add 127.0.0.2 --name 'second relay'
+check_ip node6 127.0.0.1 127.0.0.3
+check_blocked web6
+
+# Give two independent relay managers different keys and invitations to the
+# same native WireGuard exit. Only the key ownership check needs a root fixture.
+wg_machine() (
+    BASE=$WORK/$1
+    shift
+    CONF_DIR=$BASE CONFIG=$BASE/config.json STATE=$BASE/state.json
+    BACKUPS=$BASE/backups JOURNAL=$BASE/pending UPDATE_JOURNAL=$BASE/update MANAGER_LOCK_FD=
+    stat() {
+        if [[ ${!#} == "$BASE/wireguard-relay.pem" ]]; then echo '0:600'
+        else command stat "$@"; fi
+    }
+    if [[ ! -e $STATE ]]; then
+        mkdir "$BASE"
+        initial_state > "$STATE"
+        render_state "$STATE" > "$CONFIG"
+    fi
+    "$@"
+)
+wg_machine hub initialize_role exit hub --wireguard --listen 127.0.0.1 --host 127.0.0.1 --port "$wg_port"
+for relay in wg1 wg2; do
+    wg_machine hub wireguard_export_invite hub > "$WORK/invite"
+    wg_machine "$relay" initialize_role relay entry --protocol socks --listen 127.0.0.1 --port "${!relay}" --exit-link "$WORK/invite"
+    reply=$(wg_machine "$relay" wireguard_export_reply upstream)
+    wg_machine hub wizard_configure_command relays add hub "$reply" --name "$relay"
+done
+first_peer=$(wg_machine hub wizard_relay_list hub | jq -er '.[] | select(.name=="wg1") | .id')
+start_wg_hosts() {
+    local name
+    for name in hub wg1 wg2; do
+        if [[ -n ${landing_pids[$name]:-} ]]; then
+            kill "${landing_pids[$name]}"
+            wait "${landing_pids[$name]}" || true
+            unset 'landing_pids[$name]'
+        fi
+        # The userspace tunnel has its own loopback. Only the exit can
+        # translate the test destination to the host's local HTTP fixture.
+        jq --arg name "$name" --argjson port "$web" '
+            (.inbounds[] | select(.protocol=="wireguard").settings.noKernelTun) = true
+            | (.outbounds[] | select(.protocol=="freedom").settings) =
+                (if $name=="hub" then {redirect:("127.0.0.1:" + ($port|tostring)), finalRules:[
+                    {action:"allow", network:"tcp", ip:["127.0.0.1/32"], port:$port}, {action:"block"}]}
+                 else {finalRules:[{action:"block"}]} end)
+        ' "$WORK/$name/config.json" > "$WORK/$name.json"
+        "$CORE" run -c "$WORK/$name.json" > "$WORK/$name.log" 2>&1 &
+        landing_pids[$name]=$!
+    done
+    wait_ready "$wg1" "$wg2"
+}
+wg_request() {
+    local relay=$1 credentials
+    credentials=$(jq -r '.inbounds[0].settings.accounts[0] | .user + ":" + .pass' "$WORK/$relay.json")
+    curl --disable --silent --show-error --fail --max-time 10 --noproxy '' --proxy-user "$credentials" \
+        --proxy "socks5h://127.0.0.1:${!relay}" "http://192.0.2.10:$web/"
+}
+start_wg_hosts
+[[ $(wg_request wg1) == 127.0.0.1 && $(wg_request wg2) == 127.0.0.1 ]]
+wg_machine hub wizard_configure_command relays remove hub "$first_peer" --yes
+start_wg_hosts
+[[ $(wg_request wg2) == 127.0.0.1 ]]
+if wg_request wg1 >/dev/null 2>&1; then echo 'Revoked WireGuard peer still forwarded' >&2; exit 1; fi
+kill -0 "${landing_pids[wg1]}"
+echo 'Xray IP checks passed (Shadowsocks 2022, XHTTP TLS, gRPC TLS, direct, relay and WireGuard)'

@@ -229,14 +229,150 @@ check_direct entry '' ForceIPv4 ::/0
 cli wizard route entry upstream >/dev/null
 cli wizard inspect entry | jq -e '.egress_family=="" and .upstream=="upstream"' >/dev/null
 jq -e '(.outbounds|length)==3 and .routing.rules[0].outboundTag=="upstream"' "$root/conf/config.json" >/dev/null
+# One effective route per entry, including after switching just one of several
+# entries sharing an exit. Check both the wizard and the generated Xray rules.
+check_relays() {
+    cli wizard nodes | jq -e --argjson expected "$1" '
+        all(.[]; .role=="relay" and .route=="ready" and .route_scoped) and
+        (map({key:.tag,value:.upstream}) | from_entries) == $expected
+    ' >/dev/null
+    jq -e --argjson expected "$1" '
+        (.routing.rules|length) == ($expected|length) and
+        all(.routing.rules[]; (.inboundTag|length)==1) and
+        (.routing.rules | map({key:.inboundTag[0],value:.outboundTag}) | from_entries) == $expected
+    ' "$root/conf/config.json" >/dev/null
+}
+cli setup
+echo 'socks5://user:secret@10.0.0.1:1080' > "$root/east"
+echo 'socks5tls://user:secret@west.test:443' > "$root/west"
+cli init relay a --protocol socks --port 1081 --exit-link "$root/east" >/dev/null
+cp "$root/conf/config.json" "$root/first"
+reject outbound add west --exit-link "$root/west" --type direct
+reject outbound add west --exit-link "$root/upstream"
+reject outbound add upstream --exit-link "$root/west"
+cli outbound add west --exit-link "$root/west" >/dev/null
+jq -e --slurpfile before "$root/first" 'del(.outbounds[-1]) == $before[0]' "$root/conf/config.json" >/dev/null
+reject wizard create relay b --protocol socks --outbound direct
+reject wizard create relay b --protocol socks --outbound west --exit-link "$root/east"
+cli wizard create relay b --protocol socks --port 1082 --outbound upstream >/dev/null
+cli wizard create relay c --protocol http --port 1083 --outbound west >/dev/null
+check_relays '{"a":"upstream","b":"upstream","c":"west"}'
+cli wizard nodes | jq -e 'map(.upstream_endpoint)==["10.0.0.1:1080","10.0.0.1:1080","west.test:443"]' >/dev/null
+reject wizard route b unknown
+reject wizard route b block
+touch "$root/fail-restart"
+reject wizard route b west
+visible '已恢复旧配置'
+mv "$root/fail-restart" "$root/recovered"
+before=$(cli url b default)
+cli wizard route b west >/dev/null
+[[ $(cli url b default) == "$before" ]]
+check_relays '{"a":"upstream","b":"west","c":"west"}'
+cli outbound remove-upstream upstream >/dev/null
+cli wizard nodes | jq -e 'map(.route_kind)==["blocked","upstream","upstream"] and
+    .[0].role=="relay" and .[1].upstream=="west" and .[2].upstream=="west"' >/dev/null
+cli wizard route a west >/dev/null
+check_relays '{"a":"west","b":"west","c":"west"}'
+
+# The node that created an outbound may not overwrite it once another node
+# uses it. Releasing a pending entry should not leave an orphan blackhole.
+cli setup
+cli wizard create relay owner --protocol socks --port 1080 --exit-link "$root/east" >/dev/null
+cli wizard create relay copy --protocol socks --port 1081 >/dev/null
+cli wizard route copy upstream-owner >/dev/null
+jq -e '(.outbounds | map(.tag)) == ["direct","block","upstream-owner"]' "$root/conf/config.json" >/dev/null
+cli wizard relay owner --exit-link "$root/west" >/dev/null
+check_relays '{"owner":"upstream-owner-2","copy":"upstream-owner"}'
+cli wizard inspect copy | jq -e '.upstream_endpoint=="10.0.0.1:1080"' >/dev/null
+cli delete owner >/dev/null
+cli outbound remove-upstream upstream-owner >/dev/null
+cli wizard route copy upstream-owner-2 >/dev/null
+check_relays '{"copy":"upstream-owner-2"}'
+
+# Split a legacy shared rule, keeping the rest intact. Never bypass an ACL.
+cli wizard create relay other --protocol socks --port 1082 --outbound upstream-owner-2 >/dev/null
+cli outbound add east --exit-link "$root/east" >/dev/null
+echo '{"type":"field","inboundTag":["copy","other"],"outboundTag":"upstream-owner-2","ruleTag":"shared"}' > "$root/shared"
+cli route edit 1 --json "$root/shared" >/dev/null
+cli wizard route other east >/dev/null
+check_relays '{"copy":"upstream-owner-2","other":"east"}'
+jq -e '.routing.rules[1].ruleTag=="shared" and .routing.rules[1].inboundTag==["copy"]' "$root/conf/config.json" >/dev/null
+echo '{"type":"field","port":"25","outboundTag":"block"}' > "$root/global"
+cli route add --json "$root/global" >/dev/null
+cli route move 3 1 >/dev/null
+cli wizard route copy east >/dev/null
+jq -e --slurpfile acl "$root/global" '.routing.rules[0]==$acl[0]' "$root/conf/config.json" >/dev/null
+echo '{"type":"field","port":"25","outboundTag":"upstream-owner-2"}' > "$root/global"
+cli route edit 1 --json "$root/global" >/dev/null
+reject wizard route copy east
+visible '前置全局路由'
 # Exit-side listeners and source restrictions keep their separate semantics.
 cli setup
 cli init exit landing --listen 10.50.0.2 --source 10.50.0.3 >/dev/null
 reject edit landing --bind-egress
 cli edit landing --listen 10.50.0.4 >/dev/null
 jq -e '.advertise.landing=="10.50.0.2" and .config.routing.rules[0].sourceIP==["10.50.0.3/32"]' "$root/base/state.json" >/dev/null
+
+# Legacy single-source exits need no migration. Labels belong to one exit,
+# stay out of Xray JSON and do not cause a restart.
+cli wizard relays list landing | jq -e '.==[{id:"10.50.0.3/32",source:"10.50.0.3/32",name:"",remark:""}]' >/dev/null
+cli wizard relays add landing 10.50.0.5 --name '线路 A' --remark '备用 1' >/dev/null
+reject wizard relays add landing 10.50.0.5/32
+reject wizard relays add landing 10.50.0.0/24
+reject wizard relays add landing '10.50.0.6,10.50.0.7'
+reject wizard relays add landing 203.0.113.7
+reject wizard relays remove landing 10.50.0.5
+reject wizard relays edit landing 10.50.0.5 --name $'bad\nname'
+reject wizard relays edit landing 10.50.0.9 --name absent
+cp "$root/conf/config.json" "$root/unlabelled"
+touch "$root/fail-restart"
+cli wizard relays edit landing 10.50.0.5 --name '上海 A' >/dev/null
+cmp "$root/unlabelled" "$root/conf/config.json"
+reject wizard relays remove landing 10.50.0.5 --yes
+visible '已恢复旧配置'
+reject wizard relays add landing 10.50.0.8 --name rollback
+mv "$root/fail-restart" "$root/restart-fixed"
+cli wizard relays list landing | jq -e 'length==2 and .[1].name=="上海 A" and .[1].remark=="备用 1"' >/dev/null
+cli wizard relays edit landing 10.50.0.5 --remark '' >/dev/null
+cli wizard exit-source landing 10.50.0.5 '10.50.1.7/24，10.50.2.1' >/dev/null
+cli wizard relays list landing | jq -e 'map(.id)==["10.50.0.5/32","10.50.1.0/24","10.50.2.1/32"] and .[0].name=="上海 A" and .[0].remark==""' >/dev/null
+reject wizard relays add landing 10.50.1.8
+reject wizard exit-source landing 10.50.0.5 'bad-source'
+cli wizard create exit another --listen 10.50.0.20 --port 2080 --source 10.50.0.5 --source=10.50.0.6 >/dev/null
+cli wizard relays edit another 10.50.0.5 --name '上海 B' >/dev/null
+jq '.routing.rules[:2]' "$root/conf/config.json" > "$root/first-rules"
+cli wizard relays remove landing 10.50.0.5/32 --yes >/dev/null
+cli wizard relays add landing 10.50.0.5 >/dev/null
+jq '.routing.rules[:2]' "$root/conf/config.json" | cmp - "$root/first-rules"
+cli wizard relays list landing | jq -e '.[2].name==""' >/dev/null
+cli wizard relays list another | jq -e '.[0].name=="上海 B"' >/dev/null
+cli wizard exit-source another 10.50.0.6 >/dev/null
+jq -e 'has("relay_labels")|not' "$root/base/state.json" >/dev/null
+cli wizard relays remove another 10.50.0.6 --yes >/dev/null
+cli wizard inspect another | jq -e '.role=="exit" and .route_kind=="blocked" and .relay_count==0' >/dev/null
+jq -e '[.routing.rules[] | select(.inboundTag==["another"])]==[{type:"field",inboundTag:["another"],outboundTag:"block"}]' "$root/conf/config.json" >/dev/null
+reject wizard route another direct
+cli wizard relays add another 10.50.0.7 --name restored >/dev/null
+cli wizard inspect another | jq -e '.route=="ready" and .sources==["10.50.0.7/32"] and .relay_count==1' >/dev/null
+cli delete another >/dev/null
+jq -e 'has("relay_labels")|not' "$root/base/state.json" >/dev/null
+echo '{"type":"field","inboundTag":["landing"],"port":"25","outboundTag":"block"}' > "$root/custom-rule"
+cli route add --json "$root/custom-rule" >/dev/null
+reject wizard relays remove landing 10.50.0.5 --yes
+reject wizard relays add landing 10.50.0.9
+cli setup
+reject init exit bad --listen 10.50.0.2 --source 10.50.0.3 --source ''
+reject init exit bad --listen 10.50.0.2 --source '10.50.0.3,,10.50.0.4'
+reject init exit bad --listen 10.50.0.2 --source 10.50.0.3 --source fd12::4
+reject init exit bad --listen fd12::2 --source fd12::3 --source fd12:0:0::3/128
+cli init exit ula --listen fd12::2 --source fd12::3 --source fd13::1/64 >/dev/null
+reject wizard relays add ula fd13::7
+cli wizard relays remove ula fd12::3 --yes >/dev/null
+cli wizard relays list ula | jq -e 'map(.id)==["fd13:0:0:0:0:0:0:0/64"]' >/dev/null
+
 cli setup
 cli init standalone demo --protocol socks --port 1080 --host 127.0.0.1 >/dev/null
+reject wizard relays add demo 10.50.0.3
 cli url demo default | tr -d '\n' > "$root/url"
 LC_ALL=$result_locale menu 24 80 2 8 1 1 1 0 0 0
 visible '单条分享链接'
@@ -466,6 +602,11 @@ if (( EUID == 0 )); then
     absent '普通直连仅使用'
     visible_link relay
     cli wizard inspect relay | jq -e '.role=="relay" and .listen=="2001:db8::8" and .route_kind=="blocked"' >/dev/null
+    menu 32 110 9 4 0 0 0
+    visible '一键部署 · 选择线路节点'
+    visible 'relay · shadowsocks · [2001:db8::8]:1087'
+    visible '已阻断，待选择落地机'
+    visible '线路机 · relay'
     cp "$root/base/state.json" "$root/before-edit"
     touch "$root/fail-restart"
     menu 32 110 9 2 2 7 4 1 '' yes 0 0 0 0
@@ -483,5 +624,139 @@ if (( EUID == 0 )); then
         visible '限制出网ip · 出网 IP 由落地机决定'
         absent '直连跟随监听 IP'
     done
+    # Add a named exit without moving the original entry. Pick it during
+    # deployment, then move only the original entry to share it.
+    cp "$root/base/state.json" "$root/before-landing"
+    menu 32 110 3 10 west invalid "$(<"$root/west")" no 0 0
+    visible '无效的落地机连接链接'
+    cmp "$root/base/state.json" "$root/before-landing"
+    menu 32 110 3 10 west "$(<"$root/west")" yes 0 0 0
+    visible '添加落地机出站 west'
+    cli outbound list west | jq -e '.[0].settings.servers[0].address=="west.test"' >/dev/null
+    menu 32 110 9 2 5 2 second 2 1091 yes 0 0 0 0 0
+    visible '已复用落地机出站 west'
+    check_relays '{"entry":"upstream","second":"west"}'
+    menu 32 110 9 2 1 3 2 2 no 0 0 0 0
+    visible '→ west west.test:443'
+    check_relays '{"entry":"upstream","second":"west"}'
+    menu 32 110 9 2 1 3 2 2 yes 0 0 0 0 0
+    check_relays '{"entry":"west","second":"west"}'
+    menu 32 110 3 1 0 0 0
+    visible 'west.test:443 节点 entry、second'
+    absent 'secret'
+
+    # Menu 9 opens a node picker before the role shortcuts. No role choice
+    # is required to move one entry or to add another relay from here.
+    menu 32 110 9 5 3 2 1 yes 0 0 0 0
+    visible '线路机 · second'
+    visible '→ upstream 127.0.0.1:1080'
+    check_relays '{"entry":"west","second":"upstream"}'
+    menu 32 110 9 a 2 third 2 1092 yes 0 0 0
+    visible '新建线路节点'
+    visible 'third · socks · 127.0.0.1:1092'
+    check_relays '{"entry":"west","second":"upstream","third":"west"}'
+    cli disable third >/dev/null
+    cli wizard create standalone local --protocol socks --port 1093 >/dev/null
+    cli wizard create exit landing --listen 10.50.0.2 --source 10.50.0.3 >/dev/null
+    cp "$root/base/state.json" "$root/before-picker"
+    menu 12 48 9 99 n 4 0 p 0 0
+    visible '请选择本页列出的操作'
+    visible '线路机 · third'
+    [[ $(grep -c '第 2 页' "$root/screen") == 2 ]]
+    visible '已禁用'
+    absent 'local · socks'
+    absent 'landing · socks'
+    cmp "$root/base/state.json" "$root/before-picker"
+
+    # Both TLS templates accept multiple public sources of the listener's family.
+    cli setup
+    exit_tls=(--listen 0.0.0.0 --cert "$cert" --domain site.test)
+    reject init exit bad "${exit_tls[@]}" --source 0.0.0.0/0 --source 203.0.113.10
+    cli init exit secure "${exit_tls[@]}" --source 203.0.113.10 --source 198.51.100.9 >/dev/null
+    cli wizard relays remove secure 203.0.113.10 --yes >/dev/null
+    cli wizard inspect secure | jq -e '.protocol=="trojan" and .sources==["198.51.100.9/32"]' >/dev/null
+    cli wizard create exit encrypted "${exit_tls[@]}" --port 8443 --socks-tls --source 203.0.113.10 >/dev/null
+    cli wizard relays add encrypted 198.51.100.9 --name second >/dev/null
+    cli wizard inspect encrypted | jq -e '.protocol=="socks" and .security=="tls" and .relay_count==2' >/dev/null
+    reject wizard relays add encrypted 0.0.0.0/0
+
+    # Both landing wizards manage individual relays on the same exit.
+    cli setup
+    menu 36 112 9 3 2 2 hub 10.50.0.2 '10.50.0.3 10.50.0.4' 1080 yes 0 0 0 0
+    visible '已允许 2 个来源'
+    visible '线路机管理'
+    cp "$root/base/state.json" "$root/before-relays"
+    menu 36 112 3 4 5 a invalid 10.50.0.5 cancelled '' no 0 0 0 0
+    visible '无效的线路机来源'
+    cmp "$root/base/state.json" "$root/before-relays"
+    menu 36 112 9 3 5 a 10.50.0.5 '深圳' '备用入口' yes 0 0 0 0 0
+    visible '深圳 · 10.50.0.5/32'
+    visible '备用入口'
+    menu 36 112 3 4 5 3 1 '广州' 0 3 2 '电信' 0 0 0 0 0
+    visible '线路机详情 · hub'
+    cli wizard relays list hub | jq -e 'length==3 and .[2].name=="广州" and .[2].remark=="电信"' >/dev/null
+    cp "$root/base/state.json" "$root/before-relays"
+    menu 36 112 9 3 5 3 3 no 0 0 0 0
+    cmp "$root/base/state.json" "$root/before-relays"
+    menu 36 112 9 3 7 '10.50.0.4,10.50.0.5' no 0 0 0
+    visible '将移除 10.50.0.3'
+    cmp "$root/base/state.json" "$root/before-relays"
+    touch "$root/fail-restart"
+    menu 36 112 9 3 5 1 3 yes 0 0 0 0 0
+    visible '已恢复旧配置'
+    cmp "$root/base/state.json" "$root/before-relays"
+    mv "$root/fail-restart" "$root/restart-fixed"
+    menu 36 112 3 4 5 1 3 yes 0 0 0 0 0
+    cli wizard relays list hub | jq -e 'map(.source)==["10.50.0.4/32","10.50.0.5/32"] and .[1].name=="广州"' >/dev/null
+
+    # The reply for a named WireGuard import belongs to that exit, even when
+    # both invitations assigned the same tunnel slot on different machines.
+    for name in east west; do
+        cli setup
+        cli init exit "$name" --wireguard --host "$name.test" >/dev/null
+        cli wireguard invite "$name" > "$root/$name.invite"
+    done
+    cli setup
+    for name in east west; do
+        cli outbound add "$name" --exit-link "$root/$name.invite" > "$root/screen"
+        reply=$(cli wireguard relay-link "$name")
+        visible "$reply"
+        [[ $reply == *"@$name.test:51820?peer="* ]]
+    done
+    cli wizard create relay one --protocol socks --port 1091 --outbound east >/dev/null
+    cli wizard create relay two --protocol socks --port 1092 --outbound west >/dev/null
+    check_relays '{"one":"east","two":"west"}'
+    cli wizard nodes | jq -e 'map(.upstream_endpoint)==["east.test:51820","west.test:51820"]' >/dev/null
+
+    # Register a native WireGuard reply and a second distinct public key.
+    cli setup
+    cli init exit hub --wireguard --host 192.0.2.1 >/dev/null
+    cli wireguard invite hub > "$root/hub.invite"
+    menu 36 112 3 4 5 a i 0 0 0 0 0
+    visible "$(<"$root/hub.invite")"
+    cli outbound add back --exit-link "$root/hub.invite" >/dev/null
+    reply=$(cli wireguard relay-link back)
+    first=$(cli wireguard key)
+    other=$(<"$root/east.invite")
+    other=${other#wireguard://}
+    other=${other%%@*}
+    menu 36 112 9 3 5 a "$reply" '广州' '主线' yes 0 0 0 0 0
+    visible '广州 · 隧道 2'
+    cli wizard relays add hub "$other" --name '深圳' --remark '备用' >/dev/null
+    cli wireguard peer add hub "$reply" >/dev/null
+    cli wizard relays list hub | jq -e --arg first "$first" --arg other "$other" '
+        map(.id)==[$first,$other] and map(.slot)==[2,3] and map(.name)==["广州","深圳"]
+        and map(.remark)==["主线","备用"] and all(.[]; .sendThrough=="192.0.2.1")' >/dev/null
+    reject wizard relays add hub "$other" --name duplicate
+    reject wizard relays remove hub "$first"
+    cli wizard relays edit hub "$other" --name '上海' >/dev/null
+    menu 36 112 3 4 5 1 3 yes 0 0 0 0 0
+    visible '上海 · 隧道 3'
+    cli wireguard peer list hub | jq -e --arg other "$other" 'length==1 and
+        (.[0] | .publicKey==$other and .slot==3 and .name=="上海" and .remark=="备用" and .sendThrough=="192.0.2.1")' >/dev/null
+    jq -e --arg other "$other" '(.relay_labels.hub|keys)==[$other] and (.wireguard_egress.hub|keys)==[$other]' "$root/base/state.json" >/dev/null
+    cli wizard relays remove hub "$other" --yes >/dev/null
+    cli wizard relays list hub | jq -e '.==[]' >/dev/null
+    jq -e 'has("relay_labels") or has("wireguard_egress") | not' "$root/base/state.json" >/dev/null
 fi
 echo 'Client IP, menu, Certbot and QR regression tests passed'
